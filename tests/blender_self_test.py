@@ -236,7 +236,7 @@ def build_custom(tag, with_rig=True):
     """A T-posed character with longer arms and shorter legs, stored Y-up, in
     inches, in two parts, turned and moved away, with a shape key, a texture
     and a rig of its own."""
-    V, T, L = capsules(skeleton(0, leg=0.92, arm=1.12))
+    V, T, L = capsules(skeleton(0, leg=0.92, arm=1.18))
     V = V @ np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float).T * 39.37   # Y-up, inches
     names = [b[0] for b in skeleton(0)]
     upper = np.array([not names[i].split('.')[0] in ('thigh', 'shin', 'foot') for i in L])
@@ -497,6 +497,20 @@ def test_real(mod):
                 log(f"  (vertex count changed {len(W0)} -> {len(W1)}: sealing merged split vertices)")
             gap = nearest_mean(world_verts(mine[0]), world_verts(original)) / max(rig.h, 1e-9)
             check("copy back on the original", gap < 0.01, f"mean gap {gap * 100:.2f}% of height")
+
+    sets = mod._fp_arm_sets(arm)
+    game = mod._find_game_folder(arm)
+    log(f"  first-person arms: {sets or 'no stock multiplayer character uses this mesh'}")
+    log(f"  Red Faction folder: {game or 'not found'}")
+    if sets and game and custom_parts(arm):
+        out = os.path.join(tempfile.gettempdir(), "rf_selftest_arms")
+        select(custom_parts(arm))
+        res = step("Make First-Person Arms runs",
+                   lambda: bpy.ops.rfchar.make_fp_arms('EXEC_DEFAULT', directory=out, game_folder=game))
+        if res is not None:
+            made = sorted(os.listdir(out)) if os.path.isdir(out) else []
+            check("first-person arm textures written", 'FINISHED' in res and len(made) >= 3,
+                  f"{len(made)} files: {', '.join(made[:9])}")
 
     if CUSTOM_MODEL:
         log(f"\nYour model: {CUSTOM_MODEL}")

@@ -8,7 +8,7 @@ Blender add-on for importing and exporting Red Faction character meshes (V3C/V3M
 - **V3C Export:** Full mesh export with skeleton, weights, collision spheres, and prop points
 - **RFA Import/Export:** Batch import stock animations, preview in Blender; unedited animations re-export byte-exact, edited ones with your changes
 - **Custom Mesh Workflow:** Import OBJ/FBX/glTF/DAE/GLM, then one click (Auto Setup) lines it up with the RF character (any up axis, facing or unit), seals the gaps between its pieces, fits it to the RF skeleton's pose and proportions, copies the weights and repairs the mesh; or do each step yourself. Export with up to 7 textures
-- **Textures:** Convert textures to RF-ready TGAs in one click, combine textures into an atlas, see which files each multiplayer character loads
+- **Textures:** Convert textures to RF-ready TGAs in one click, combine textures into an atlas, see which files each multiplayer character loads, make matching first-person arm textures
 - **Animation Management:** Browse and switch animations, delete individually or in bulk
 - **Blender 4.0–5.0+** compatible (layered action API supported)
 
@@ -40,13 +40,13 @@ The sidebar follows these steps:
 2. **Your mesh.** Import Mesh (OBJ, FBX, glTF, DAE, GLM, STL, PLY); the new parts are left selected. Press **Auto Setup**. It:
    - turns, scales and moves your mesh onto the RF character (it works out which way is up and which way the mesh faces, and centimetres or inches);
    - removes loose vertices and zero-size faces, flips parts that are inside out, and seals gaps: border vertices that lie close together become one, and the parts are joined into one mesh;
-   - finds your mesh's pose (T-pose, arms down) and where its proportions differ from the RF skeleton's, copies the weights, then moves your mesh onto the skeleton: limbs into the RF pose, limbs that are 6% or more too long or short resized, hips on the skeleton, feet on the floor;
+   - finds your mesh's pose (T-pose, arms down) and where its proportions differ from the RF skeleton's, copies the weights, then moves your mesh onto the skeleton: arms and legs into the RF pose, arms that end 10% or more short of or past the RF hands resized, legs resized when the feet are off the floor;
    - fills vertices left without weights, keeps 4 bones per vertex, gives both sides of every seam the same weights and selects anything it couldn't fix.
 
    It lists every change it made to your mesh's proportions. Untick "Adjust proportions" to keep them as they are.
 
    Step by step instead: **Auto Align** (or **Height Only**, the old Fit, plus the Turn buttons), **Seal Gaps**, **Match Pose** (adjust any limb in Pose Mode afterwards), then Copy Weights. Proportions are only adjusted by Auto Setup. Transforms don't need applying; export writes the mesh where it sits in the scene.
-3. **Weights.** Copy Weights from RF Mesh binds the parts to the RF armature and copies the RF character's weights from the nearest point of its surface. A spot far from the RF mesh (a cape, a coat) or facing away from it (the inside of an arm, next to the chest) takes the weights of the nearest spot of your mesh that did match, so it follows where it is attached. Small loose parts (buttons, eyes, armour plates) follow a single bone. Shape keys are kept. **Check & Repair** fixes what it can and selects the rest, including vertices that follow a bone far away from them; fix those in Weight Paint, then press Limit to 4 Bones.
+3. **Weights.** Copy Weights from RF Mesh binds the parts to the RF armature and copies the RF character's weights from the nearest point of its surface. A spot far from the RF mesh (a cape, a coat) or facing away from it (the inside of an arm, next to the chest) takes the weights of the nearest spot of your mesh that did match, so it follows where it is attached. Small loose parts (buttons, eyes, armour plates: under 5% of the height) follow a single bone. Shape keys are kept. **Check & Repair** fixes what it can and selects the rest, including vertices that follow a bone far away from them; fix those in Weight Paint, then press Limit to 4 Bones.
 4. **Textures.** Press Convert Textures for RF: every texture of your mesh is written as an RF-ready TGA into one folder and your materials switch to those files, so Blender shows what the game gets. Click a texture in the list to rename it, replace its image or select the faces that use it. RF allows 7 textures per character; Combine Textures merges some into one.
 5. **Export.** Export V3C writes every visible part bound to the armature as one mesh, and saves each texture as an uncompressed `.tga` next to the V3C.
 
@@ -65,6 +65,12 @@ Some multiplayer characters wear a skin (`$SkinName` in pc_multi.tbl, `$Skin` in
 
 - No skin (for example Executive Parker on parker_suit.v3c): your texture names are used as they are.
 - A skin (for example Envirosuit Parker on miner.v3c): Use These Names renames your textures, in order, to the skin's files, so the files you ship replace those stock textures. They replace them for every character that uses the same files, and only as many textures as the skin has fit.
+
+## First-person arms
+
+In first person the player sees arms holding the weapon. Each stock multiplayer character has three textures for them (hand, forearm, upper arm), named in `fpgun.tbl`; the Textures panel lists them for the imported character. **Make First-Person Arms** (also an option in Convert Textures for RF) writes those three files for your character into your texture folder: the stock textures, read from the game's `.vpp` files, repainted in the colours your mesh has on the hand, forearm and upper-arm bones. It also writes the `_red` and `_blue` versions the game loads in team games. Put the files in your mod with the character's other textures.
+
+Only the textures change; the arm's shape stays the stock one. Some characters share a set (the three suit characters, for example), so replacing it changes all of them; the report names them.
 
 ## Custom Mesh Tips
 

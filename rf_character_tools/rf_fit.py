@@ -340,9 +340,40 @@ def surface_weights(W_src, src_verts, src_tris, tri_index, closest):
             + W_src[t[:, 2]] * bc[:, 2:3])
 
 
+def vertex_normals(verts, tris, weld_tol=0.0):
+    """Area-weighted vertex normals; with weld_tol, vertices that sit on each other
+    (split along UV seams) share one normal."""
+    verts = np.asarray(verts, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    fn = np.cross(verts[tris[:, 1]] - verts[tris[:, 0]], verts[tris[:, 2]] - verts[tris[:, 0]])
+    labels = coincident_groups(verts, weld_tol) if weld_tol > 0 else np.arange(len(verts))
+    k = int(labels.max()) + 1 if len(labels) else 0
+    acc = np.zeros((k, 3))
+    for c in range(3):
+        np.add.at(acc, labels[tris[:, c]], fn)
+    acc /= np.maximum(np.linalg.norm(acc, axis=1, keepdims=True), 1e-12)
+    return acc[labels]
+
+
+def smooth_normals_at(verts, tris, tri_index, points, face_normals=None):
+    """Smooth surface normals at points on the given triangles."""
+    verts = np.asarray(verts, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    vn = vertex_normals(verts, tris, weld_tol=1e-5 * max(height(verts), 1e-9))
+    t = tris[tri_index]
+    bc = barycentric(points, verts[t[:, 0]], verts[t[:, 1]], verts[t[:, 2]])
+    sn = vn[t[:, 0]] * bc[:, 0:1] + vn[t[:, 1]] * bc[:, 1:2] + vn[t[:, 2]] * bc[:, 2:3]
+    ln = np.linalg.norm(sn, axis=1)
+    if face_normals is not None:
+        flat = ln < 1e-6
+        sn[flat] = np.asarray(face_normals, dtype=np.float64)[flat]
+        ln = np.linalg.norm(sn, axis=1)
+    return sn / np.maximum(ln, 1e-12)[:, None]
+
+
 def transfer_weights(W_src, src_verts, src_tris, tri_index, closest, src_normals,
                      verts, normals, edges, h,
-                     max_gap=0.05, max_angle=60.0, rigid_size=0.08, limit=4):
+                     max_gap=0.05, max_angle=60.0, rigid_size=0.05, limit=4):
     """Bone weights for a mesh from the RF mesh's surface.
 
     Each vertex takes the weights of the nearest point of the RF surface, but only
@@ -351,16 +382,20 @@ def transfer_weights(W_src, src_verts, src_tris, tri_index, closest, src_normals
     Vertices that fail take the weights of the nearest vertex that passed, along
     the mesh (so a cape follows where it is attached), then are smoothed.
     Parts with no passing vertex keep the nearest-point weights. Small loose parts
-    (shorter than rigid_size of the height: buttons, eyes, armour plates) move
-    with one bone. Returns (weights, matched mask, stats)."""
+    (shorter than rigid_size of the height: buttons, eyes, armour plates; hands
+    are bigger) move with one bone. Returns (weights, matched mask, stats)."""
     verts = np.asarray(verts, dtype=np.float64)
     n = len(verts)
     W = surface_weights(W_src, src_verts, src_tris, tri_index, closest)
     gap = np.linalg.norm(verts - closest, axis=1)
     nn = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
-    sn = src_normals / np.maximum(np.linalg.norm(src_normals, axis=1, keepdims=True), 1e-12)
+    # The source's smooth normal at the closest point. A face normal can be far
+    # off a vertex normal on a low-poly mesh (RF's are), which failed vertices
+    # lying right on the surface
+    sn = smooth_normals_at(src_verts, src_tris, tri_index, closest, src_normals)
     facing = np.einsum('ij,ij->i', nn, sn) >= math.cos(math.radians(max_angle))
-    matched = (gap <= max_gap * h) & facing
+    # On the surface itself (within 0.3% of the height) there is nothing to tell apart
+    matched = (gap <= max_gap * h) & (facing | (gap <= 0.003 * h))
 
     labels = islands(n, edges)
     owner, _ = geodesic_source(n, edges, verts, matched)
@@ -630,7 +665,8 @@ def chain_axes(heads, tails, parents, chains):
 
 def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample=400,
              target_sample=2000, min_verts=20, accept=0.85, max_angle=90.0, cap=0.12,
-             stretch=True, max_stretch=0.25, min_stretch=0.06, stance=None, progress=None):
+             stretch=True, max_stretch=0.25, min_stretch=0.10, stance=None, target_verts=None,
+             progress=None):
     """Bend (and, with stretch, lengthen or shorten) the RF skeleton's limbs so the
     RF mesh takes the target points' pose and limb lengths.
 
@@ -640,9 +676,15 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
     when nothing helps much (accept), so limbs that already match stay put. The
     limb's last bone (hand, foot, head) keeps its size.
 
-    stance (from leg_stance) says the target's legs join at another height: the
-    whole skeleton is first moved up or down by stance['shift'] and the legs
-    made longer or shorter so the feet stand on stance['floor'].
+    target_verts are the target mesh's own vertices; with them a limb's length is
+    measured between real vertices instead of sampled points. The measurement
+    runs to the fingertips, so an open hand against a fist reads as a few percent
+    of arm length: changes under min_stretch are left alone.
+
+    stance (from leg_stance) says the target stands higher or lower than the RF
+    character: the legs are made longer or shorter so the feet stand on
+    stance['floor'] (and the whole skeleton is first moved by stance['shift'],
+    normally 0).
 
     Returns a dict: deltas (per bone 3x3 rotation), scales and axes (per bone
     stretch along its axis), shift (of the whole skeleton), moved [(bone,
@@ -653,6 +695,7 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
     rf_verts = np.asarray(rf_verts, dtype=np.float64)
     nb = len(heads)
     target = np.asarray(target, dtype=np.float64)
+    tip_pts = np.asarray(target_verts, dtype=np.float64) if target_verts is not None else target
     shift = np.array([0.0, 0.0, float(stance['shift'])]) if stance else None
     Q = subsample(target, target_sample, seed=3)
     capd = cap * h
@@ -661,7 +704,7 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
     # Points spread evenly over the RF surface (like the target's), with the
     # weights there; a mesh's vertices bunch up where it has detail
     if rf_tris is not None and len(rf_tris):
-        S, ti = sample_surface(rf_verts, rf_tris, 4000, seed=6)
+        S, ti = sample_surface(rf_verts, rf_tris, 12000, seed=6)
         t = np.asarray(rf_tris)[ti]
         bc = barycentric(S, rf_verts[t[:, 0]], rf_verts[t[:, 1]], rf_verts[t[:, 2]])
         WS = W[t[:, 0]] * bc[:, 0:1] + W[t[:, 1]] * bc[:, 1:2] + W[t[:, 2]] * bc[:, 2:3]
@@ -735,6 +778,7 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
         # The limb's share of the surface: lets both directions of the distance
         # count the same
         share = len(idx) / len(S)
+        limb_V, limb_W = S[idx], WS[idx]     # every sample of the limb, for measuring its tip
         if len(idx) > sample:
             idx = rng.choice(idx, size=sample, replace=False)
         Vs, Ws = S[idx], WS[idx]
@@ -746,11 +790,20 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
         Qn = Q[np.linalg.norm(Q - pivot, axis=1) <= reach]
         if len(Qn) < 10:
             continue
-        static = deform(S[mass <= 0.5], WS[mass <= 0.5], A, c)
+        rest_idx = np.flatnonzero(mass <= 0.5)
+        if len(rest_idx) > 3000:
+            rest_idx = rng.choice(rest_idx, size=3000, replace=False)
+        static = deform(S[rest_idx], WS[rest_idx], A, c)
         q_static = nearest(Qn, static)[1] if len(static) else np.full(len(Qn), np.inf)
         qq = np.einsum('ij,ij->i', Qn, Qn)
-        Tn = target[np.linalg.norm(target - pivot, axis=1) <= reach]
+        Tn = tip_pts[np.linalg.norm(tip_pts - pivot, axis=1) <= reach]
         t_static = nearest(Tn, static)[1] if len(static) else np.full(len(Tn), np.inf)
+        # The limb's own vertices, for its tip (surface samples without a mesh)
+        if rf_tris is not None and len(rf_tris):
+            vmass = W[:, subtree(root)].sum(axis=1) > 0.5
+            tipV, tipW = rf_verts[vmass], W[vmass]
+        else:
+            tipV, tipW = limb_V, limb_W
         in_sub = {b: Ws[:, subtree(b)].sum(axis=1) > 0.5 for b in chain}
         stretch_bones = chain[:-1]
 
@@ -808,7 +861,8 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
             cur = float(sc[stretch_bones[0]]) if stretch_bones else 1.0
             if not stretch or not stretch_bones:
                 return cur, e_now
-            pts, A, c, _ = pose(dl, sc)
+            A, c, _ = _transforms(heads, parents, dl, sc, axes, shift)
+            pts = deform(limb_V, limb_W, A, c)
             piv = A[root] @ heads[root] + c[root]
             far = np.linalg.norm(pts - piv, axis=1)
             tip = pts[far >= np.quantile(far, 0.97)].mean(axis=0)
@@ -820,18 +874,20 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
             span = (A[last] @ heads[last] + c[last] - piv) @ u
             if span < 0.05 * h:
                 return cur, e_now
-            # Target points that belong to this limb: nearer to it than to the
+            # Target vertices that belong to this limb: nearer to it than to the
             # rest of the RF mesh. Where each side's outer half ends is compared.
             d_t = nearest(Tn, pts)[1]
             mine = (d_t < t_static) & (d_t <= capd)
-            p_rf = (pts - piv) @ u
+            p_rf = (deform(tipV, tipW, A, c) - piv) @ u
             p_t = (Tn[mine] - piv) @ u
+            if not len(p_rf) or not len(p_t):
+                return cur, e_now
             half = 0.5 * p_rf.max()
             p_rf, p_t = p_rf[p_rf >= half], p_t[p_t >= half]
-            if len(p_rf) < 20 or len(p_t) < 20:
+            if len(p_rf) < 5 or len(p_t) < 5:
                 return cur, e_now
-            t_rf = np.quantile(p_rf, 0.9)
-            t_q = np.quantile(p_t, 0.9)
+            t_rf = np.quantile(p_rf, 0.98)
+            t_q = np.quantile(p_t, 0.98)
             f = cur * (1.0 + (t_q - t_rf) / span)
             f = float(min(max(f, 1.0 - max_stretch), 1.0 + max_stretch))
             if abs(f - cur) < 0.01 or abs(f - 1.0) < min_stretch:
@@ -883,58 +939,22 @@ def fit_pose(heads, tails, parents, rf_verts, W, target, h, rf_tris=None, sample
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  Leg and torso proportions
+#  Leg length
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def leg_split_height(points, slices=200, strip=0.006):
-    """Height (as a share of the mesh's height, from its lowest point) where the
-    legs join: below it the middle of the body is empty, above it filled. None
-    when that can't be told (a robe, a skirt, legs pressed together)."""
-    points = np.asarray(points, dtype=np.float64)
-    if len(points) < 1000:
-        return None
-    z0 = points[:, 2].min()
-    h = np.ptp(points[:, 2])
-    if h <= 1e-9:
-        return None
-    top = points[points[:, 2] > z0 + 0.6 * h]
-    xc = np.median(top[:, 0]) if len(top) else np.median(points[:, 0])
-    mid = np.abs(points[:, 0] - xc) < strip * h
-    zi = np.clip(((points[mid, 2] - z0) / h * slices).astype(int), 0, slices - 1)
-    filled = np.bincount(zi, minlength=slices) >= 2
-    lo, hi = int(0.08 * slices), int(0.75 * slices)
-    for k in range(int(0.25 * slices), hi):
-        run = filled[k:k + 8]
-        if run.all():
-            below = filled[lo:k]
-            # The gap between the legs has to be there nearly all the way down
-            if len(below) and below.mean() <= 0.1:
-                return k / slices
-            return None
-    return None
+def leg_stance(verts, rf_verts, h, min_change=0.015, max_change=0.10):
+    """Whether a mesh lined up with the RF character stands higher or lower than it:
+    {'shift': 0.0, 'floor': the height the mesh stands on}, for fit_pose to make
+    the legs reach. None when the difference is too small to change a mesh for
+    (under 1.5% of the height), or so large (over 10%) that something other than
+    leg length is behind it, such as a cape that hangs below the feet.
 
-
-def leg_stance(points, rf_points, h, min_change=0.015, max_change=0.10):
-    """How the target's legs sit compared with the RF character's, when both show
-    where their legs join: {'shift': how far up the target's hips are, 'floor':
-    the height the target stands on}. None when it can't be told, when the
-    difference is too small to change a mesh for, or so large that it is more
-    likely a misreading."""
-    a = leg_split_height(points)
-    b = leg_split_height(rf_points)
-    if a is None or b is None:
+    Only the legs change; the body above them stays where lining up put it."""
+    floor = float(np.asarray(verts)[:, 2].min())
+    drop = floor - float(np.asarray(rf_verts)[:, 2].min())
+    if not min_change * h <= abs(drop) <= max_change * h:
         return None
-    pz, rz = np.asarray(points)[:, 2], np.asarray(rf_points)[:, 2]
-    mine = pz.min() + a * np.ptp(pz)
-    theirs = rz.min() + b * np.ptp(rz)
-    floor = float(np.quantile(pz, 0.002))
-    rf_floor = float(np.quantile(rz, 0.002))
-    shift = float(mine - theirs)
-    drop = floor - rf_floor
-    if max(abs(shift), abs(drop)) < min_change * h or max(abs(shift), abs(drop)) > max_change * h:
-        return None
-    # The feet stand on the lowest point of the mesh, not on the 0.2% line
-    return {'shift': shift, 'floor': float(rz.min()) + drop}
+    return {'shift': 0.0, 'floor': floor}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

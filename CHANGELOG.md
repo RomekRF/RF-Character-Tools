@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.13.0 — First-person arms, tested on the stock characters
+
+First-person arms
+- The Textures panel now lists, for each stock multiplayer character that uses the imported mesh, the three textures its first-person arms use (hand, forearm, upper arm; from pc_multi.tbl and fpgun.tbl).
+- New Make First-Person Arms, and an option in Convert Textures for RF that does the same: writes those three textures for your character. The stock textures are read straight from the game's .vpp files and repainted in your mesh's colours where it follows the hand, forearm and upper-arm bones. Where a stock texture is suit cloth (the part its red and blue team versions paint differently) only the cloth is repainted, so plates, straps and seams stay. A texture with no cloth is repainted whole.
+- The `_red` and `_blue` team versions are written too (the game loads those in team games, and would otherwise show the stock arms). By default they equal the normal one; "Red and blue cloth" tints the cloth instead.
+- Red Faction's folder is found by itself (remembered once found); it can be set in the dialog.
+- Only textures change: the arm's shape in first person stays the stock one. Some sets are shared between characters; the report says which other characters the files belong to.
+
+Auto Setup, after running it on all 20 stock multiplayer characters
+- Each stock mesh, laid down, turned and scaled, comes back lined up with nothing bent or resized, with its own weights to within 1 to 2%.
+- Legs: v1.12 moved the body to where the legs join; that reading turned out unsteady on real meshes (coats, holsters). Now only the legs change, and only to put the feet on the floor when they are more than 1.5% of the height above or below it.
+- Arms: length is now measured between real vertices, the same way on both meshes, and changed only from 10% (was 6%): an open hand against a closed one already reads as a few percent.
+- Copy Weights compares against the RF surface's smooth normals and accepts a vertex lying on the surface whatever its normal. On the low-poly RF meshes the old check failed about one vertex in six and gave those their neighbours' weights.
+- Loose parts are made rigid from 5% of the height down (was 8%); hands modelled as separate pieces are bigger than that and keep bending.
+
 ## v1.12.0 — Seal, proportions, Blender 5.3
 
 Your mesh

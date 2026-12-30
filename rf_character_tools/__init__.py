@@ -1,7 +1,7 @@
 bl_info = {
     "name": "RF Character Tools (V3C/V3M/RFA)",
     "author": "RF VFX Tools",
-    "version": (1, 12, 0),
+    "version": (1, 13, 0),
     "blender": (4, 0, 0),
     "location": "File > Import/Export, 3D View > Sidebar > RF Character",
     "description": "Import and export Red Faction character meshes, animations, and rigs",
@@ -20,6 +20,7 @@ from bpy_extras.io_utils import ImportHelper, ExportHelper
 from mathutils import Vector, Quaternion, Matrix
 
 from . import rf_fit
+from . import rf_arms
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -4904,32 +4905,36 @@ def _match_pose(context, rig, objs, progress=None):
     return [(rig.bone_names[b], a) for b, a in fp['moved']]
 
 
+def _parts_vertices(arm_obj, objs):
+    """Every vertex of the parts, in armature space."""
+    import numpy as np
+    out = [_mesh_arrays(o.data, _to_arm_space(arm_obj, o))[0] for o in objs]
+    out = [v for v in out if len(v)]
+    return np.vstack(out) if out else np.zeros((0, 3))
+
+
 def _fit_limbs(rig, objs, adjust=True, progress=None):
     """Work out how the RF skeleton has to change to lie in the parts: limbs bent
-    to their pose and, with adjust, limbs made longer or shorter and the hips
-    moved to where the parts' legs join. Nothing in the scene changes; Copy
-    Weights uses the result and then brings your mesh back onto the real
-    skeleton, which is what changes your mesh's proportions.
+    to their pose and, with adjust, arms made longer or shorter to end where the
+    parts' arms end and legs to stand where the parts stand. Nothing in the scene
+    changes; Copy Weights uses the result and then brings your mesh back onto
+    the real skeleton, which is what changes your mesh's proportions.
 
     Returns (bent [(bone, degrees)], lengths [(bone, factor for your mesh)],
-    upper body move for your mesh as a share of the height, (A, c) or None)."""
-    pts = _parts_points(rig.arm, objs, 6000)
-    stance = None
-    if adjust:
-        dense = _parts_points(rig.arm, objs, 40000)
-        if len(dense) >= 1000:
-            stance = rf_fit.leg_stance(
-                dense, rf_fit.sample_surface(rig.verts, rig.tris, 40000, seed=8)[0], rig.h)
+    (A, c) or None)."""
+    pts = _parts_points(rig.arm, objs, 20000)
+    verts = _parts_vertices(rig.arm, objs)
+    stance = rf_fit.leg_stance(verts, rig.verts, rig.h) if adjust and len(verts) else None
     fp = rf_fit.fit_pose(rig.heads, rig.tails, rig.parents, rig.verts, rig.W, pts, rig.h,
-                         rf_tris=rig.tris, stretch=adjust, stance=stance, progress=progress)
+                         rf_tris=rig.tris, stretch=adjust, stance=stance,
+                         target_verts=verts if len(verts) else None, progress=progress)
     bent = [(rig.bone_names[b], a) for b, a in fp['moved']]
     # The RF limb was stretched by f to reach your mesh's, so your mesh's limb
     # changes by 1/f when it is brought back to the real skeleton
     lengths = [(rig.bone_names[b], 1.0 / f) for b, f in fp['stretched']]
-    moved = -stance['shift'] / rig.h if stance else 0.0
-    if not bent and not lengths and not stance:
-        return bent, lengths, moved, None
-    return bent, lengths, moved, rf_fit.bone_transforms(
+    if not bent and not lengths:
+        return bent, lengths, None
+    return bent, lengths, rf_fit.bone_transforms(
         rig.heads, rig.parents, fp['deltas'], fp['scales'], fp['axes'], fp['shift'])
 
 
@@ -5035,7 +5040,7 @@ def _copy_weights(context, rig, objs, transforms=None, max_gap=0.05, rigid_small
         progress(2, 4)
     Ww, _, st = rf_fit.transfer_weights(
         rig.W, src, rig.tris, tri, closest, snrm, Vw, Nw, Ew, rig.h,
-        max_gap=max_gap, rigid_size=0.08 if rigid_small_parts else 0.0)
+        max_gap=max_gap, rigid_size=0.05 if rigid_small_parts else 0.0)
     W = Ww[labels]
     if progress:
         progress(3, 4)
@@ -5529,7 +5534,7 @@ class RFCHAR_OT_TransferWeights(bpy.types.Operator):
     )
     rigid_small_parts: BoolProperty(
         name="Rigid small parts",
-        description="Loose pieces smaller than 8% of the height (buttons, eyes, armour plates) move "
+        description="Loose pieces smaller than 5% of the height (buttons, eyes, armour plates) move "
                     "with a single bone instead of bending",
         default=True,
     )
@@ -5758,14 +5763,14 @@ class RFCHAR_OT_AutoSetup(bpy.types.Operator):
                              description="For a mesh made in another pose (T-pose, arms down): find "
                                          "its pose, copy weights in it, then move it into the RF pose")
     adjust: BoolProperty(name="Adjust proportions", default=True,
-                         description="When your mesh's limbs are clearly longer or shorter than the "
-                                     "RF skeleton's, or its legs join higher or lower, stretch or "
-                                     "shrink just those parts so the joints sit on the skeleton. "
-                                     "Limb changes under 6% are left alone; each change is reported")
+                         description="Resize just the limbs that don't fit the RF skeleton: arms "
+                                     "that end 10% or more short of or past the RF hands, and legs "
+                                     "that leave the feet above or below the floor. Hands, feet, "
+                                     "head and body keep their size; each change is reported")
     weights: BoolProperty(name="Copy weights", default=True)
     rigid_small_parts: BoolProperty(
         name="Rigid small parts", default=True,
-        description="Loose pieces smaller than 8% of the height move with a single bone")
+        description="Loose pieces smaller than 5% of the height move with a single bone")
     repair: BoolProperty(name="Check and repair", default=True)
 
     def invoke(self, context, event):
@@ -5822,17 +5827,13 @@ class RFCHAR_OT_AutoSetup(bpy.types.Operator):
                 transforms = None
                 if self.weights and self.match_pose:
                     prog.stage(2)
-                    bent, lengths, moved, transforms = _fit_limbs(rig, targets, self.adjust, prog.sub)
+                    bent, lengths, transforms = _fit_limbs(rig, targets, self.adjust, prog.sub)
                     if bent:
                         lines.append(('INFO', "Pose matched at " + ", ".join(
                             f"{n} {round(a)}°" for n, a in bent[:6])))
                     if lengths:
                         lines.append(('INFO', "Proportions: length of the limb from " + ", ".join(
                             f"{n} {_percent(f)}" for n, f in lengths[:6])))
-                    if abs(moved) >= 0.005:
-                        lines.append(('INFO', f"Proportions: body above the legs moved "
-                                              f"{'up' if moved > 0 else 'down'} by {abs(moved) * 100:.1f}% "
-                                              "of the height, to put the hips on the skeleton"))
                 if self.weights:
                     prog.stage(3)
                     t = _copy_weights(context, rig, targets, transforms=transforms,
@@ -8183,6 +8184,12 @@ class RFCHAR_OT_ConvertTextures(bpy.types.Operator):
                ('2048', "2048", ""), ('4096', "4096", "")],
         default='1024',
     )
+    fp_arms: BoolProperty(
+        name="Also make first-person arm textures",
+        description="Write the hand, forearm and upper-arm textures of the arms seen in first person, "
+                    "repainted in your mesh's colours (see Make First-Person Arms)",
+        default=True,
+    )
 
     def invoke(self, context, event):
         if not self.directory:
@@ -8203,6 +8210,13 @@ class RFCHAR_OT_ConvertTextures(bpy.types.Operator):
                           + (f", {colour_only} from a colour only" if colour_only else ""))
         layout.prop(self, "directory")
         layout.prop(self, "max_size")
+        arm_obj = _find_rf_armature(context)
+        if arm_obj and _fp_arm_sets(arm_obj):
+            row = layout.row()
+            row.enabled = bool(_find_game_folder(arm_obj))
+            row.prop(self, "fp_arms")
+            if not row.enabled:
+                layout.label(text="Red Faction's folder not found: use Make First-Person Arms", icon='INFO')
 
     def execute(self, context):
         import numpy as np
@@ -8250,8 +8264,301 @@ class RFCHAR_OT_ConvertTextures(bpy.types.Operator):
         _save_texture_folder(self.directory)
         for p in problems:
             self.report({'WARNING'}, f"Not converted: {p}")
-        self.report({'INFO'}, f"Converted {done} texture{'s' if done != 1 else ''} into {folder}")
+        arms = ""
+        game = _find_game_folder(arm_obj) if self.fp_arms and _fp_arm_sets(arm_obj) else ""
+        if game:
+            try:
+                written, arm_problems = _make_fp_arms(arm_obj, objs, folder, game)
+            except Exception as e:
+                written, arm_problems = [], [str(e)]
+            for p in arm_problems:
+                self.report({'WARNING'}, f"First-person arms: {p}")
+            if written:
+                share = _fp_arms_note(arm_obj, written)
+                arms = f", and {len(written)} first-person arm textures" + (f". {share}" if share else "")
+        self.report({'INFO'}, f"Converted {done} texture{'s' if done != 1 else ''} into {folder}{arms}")
         return {'FINISHED'} if done else {'CANCELLED'}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  FIRST-PERSON ARMS (the stock table, archive reading and recolouring are in
+#  rf_arms.py; this part reads the scene and writes the files)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _game_folder_config_path():
+    """Config file remembering where Red Faction is installed."""
+    try:
+        return os.path.join(bpy.utils.user_resource('CONFIG'), 'rf_character_game_folder.txt')
+    except Exception:
+        return None
+
+
+def _save_game_folder(path):
+    cfg = _game_folder_config_path()
+    if not cfg or not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(cfg), exist_ok=True)
+        with open(cfg, 'w', encoding='utf-8') as f:
+            f.write(path)
+    except Exception as e:
+        print(f"[RF Character] Could not save game folder: {e}")
+
+
+_GAME_FOLDER_CACHE = None
+
+
+def _find_game_folder(arm_obj=None):
+    """The Red Faction install folder (the one holding maps1.vpp): the remembered
+    one, else the first found among the usual places and the folders above
+    the files in use. '' when there is none."""
+    global _GAME_FOLDER_CACHE
+    if _GAME_FOLDER_CACHE and rf_arms.is_game_folder(_GAME_FOLDER_CACHE):
+        return _GAME_FOLDER_CACHE
+    tries = []
+    cfg = _game_folder_config_path()
+    if cfg and os.path.isfile(cfg):
+        try:
+            with open(cfg, 'r', encoding='utf-8') as f:
+                tries.append(f.read().strip())
+        except Exception:
+            pass
+    try:
+        import winreg
+        for key in (r"SOFTWARE\WOW6432Node\Volition\Red Faction", r"SOFTWARE\Volition\Red Faction"):
+            for value in ("InstallPath", "Path", "InstallDir"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+                        tries.append(str(winreg.QueryValueEx(k, value)[0]))
+                except OSError:
+                    pass
+    except ImportError:
+        pass
+    for drive in "CDEFG":
+        for sub in (r"Red Faction", r"RedFaction", r"Games\Red Faction", r"Games\RedFaction",
+                    r"GOG Games\Red Faction", r"Program Files (x86)\Steam\steamapps\common\Red Faction",
+                    r"SteamLibrary\steamapps\common\Red Faction", r"Program Files (x86)\THQ\Red Faction",
+                    r"Program Files (x86)\Red Faction"):
+            tries.append(f"{drive}:\\{sub}")
+    starts = [_load_texture_folder(), _load_master_folder(), bpy.data.filepath]
+    if arm_obj:
+        starts.append(arm_obj.get('rf_anim_folder', ''))
+    for start in starts:
+        d = bpy.path.abspath(start) if start else ''
+        for _ in range(5):
+            if not d:
+                break
+            tries.append(d)
+            up = os.path.dirname(d.rstrip("\\/"))
+            if up == d:
+                break
+            d = up
+    for t in tries:
+        if t and rf_arms.is_game_folder(t):
+            _GAME_FOLDER_CACHE = t
+            return t
+    return ''
+
+
+def _fp_arm_sets(arm_obj):
+    """[(screen name, (hand, forearm, bicep))] for the stock multiplayer characters
+    that use this RF character's mesh."""
+    _, chars = _mp_characters(arm_obj)
+    return [(screen, rf_arms.FP_ARMS[screen]) for screen, _, _ in chars if screen in rf_arms.FP_ARMS]
+
+
+def _arm_part_colors(arm_obj, objs):
+    """{'hand': rgb, 'forearm': rgb, 'bicep': rgb} (sRGB 0..1, None when the part has
+    no faces): the main colour of your mesh where it follows the RF hand, forearm
+    and upper-arm bones."""
+    import numpy as np
+    rig = _RFRig(arm_obj, _rf_original_mesh(arm_obj))
+    regions = rf_arms.arm_bones(rig.heads, rig.tails, rig.parents, rig.W, rig.verts)
+    slots, slot_of = _texture_slots(objs)
+    pixels = {}
+    colors = {p: [] for p in rf_arms.PARTS}
+    weights = {p: [] for p in rf_arms.PARTS}
+    for o in objs:
+        me = o.data
+        W = _read_rf_weights(o, rig.bone_names)
+        if not len(W) or not W.any():
+            continue
+        me.calc_loop_triangles()
+        nt = len(me.loop_triangles)
+        if not nt:
+            continue
+        tv = np.empty(nt * 3, dtype=np.int32)
+        me.loop_triangles.foreach_get('vertices', tv)
+        tl = np.empty(nt * 3, dtype=np.int32)
+        me.loop_triangles.foreach_get('loops', tl)
+        mi = np.empty(nt, dtype=np.int32)
+        me.loop_triangles.foreach_get('material_index', mi)
+        area = np.empty(nt, dtype=np.float32)
+        me.loop_triangles.foreach_get('area', area)
+        part = rf_arms.triangle_parts(W, tv.reshape(-1, 3), regions)
+        layer = me.uv_layers.active
+        tri_uv = None
+        if layer:
+            uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+            layer.data.foreach_get('uv', uv)
+            tri_uv = uv.reshape(-1, 2)[tl.reshape(-1, 3)]
+        for m in np.unique(mi[part >= 0]):
+            si = slot_of.get((o.name, int(m)))
+            slot = slots[si] if si is not None else None
+            img = slot['image'] if slot else None
+            flat = None
+            if img is not None and tri_uv is not None:
+                if img.name not in pixels:
+                    pixels[img.name] = _image_rgba(img)
+                rgba = pixels[img.name]
+            else:
+                rgba = None
+            if rgba is None:
+                mat = slot['materials'][0] if slot and slot['materials'] else None
+                c = np.clip(np.array(_material_base_color(mat)[:3], dtype=np.float32), 0.0, 1.0)
+                flat = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+            for k, name in enumerate(rf_arms.PARTS):
+                sel = (part == k) & (mi == m)
+                if not sel.any():
+                    continue
+                if flat is not None:
+                    colors[name].append(np.repeat(flat[None], int(sel.sum()), axis=0))
+                    weights[name].append(area[sel])
+                else:
+                    colors[name].append(rf_arms.triangle_colors(rgba, tri_uv[sel]).reshape(-1, 3))
+                    weights[name].append(np.repeat(area[sel], 7))
+    out = {}
+    for name in rf_arms.PARTS:
+        out[name] = (rf_arms.dominant_color(np.vstack(colors[name]), np.concatenate(weights[name]))
+                     if colors[name] else None)
+    return out
+
+
+def _make_fp_arms(arm_obj, objs, folder, game_folder, screens=None, team='SAME'):
+    """Write first-person arm textures for your character into folder: the stock
+    hand, forearm and upper-arm textures of the given stock characters (all that
+    use this mesh when None), repainted in your mesh's colours, each with its
+    _red and _blue team version. Returns (written file names, problems)."""
+    sets = [x for x in _fp_arm_sets(arm_obj) if screens is None or x[0] in screens]
+    if not sets:
+        return [], ["No stock multiplayer character uses this mesh"]
+    if not game_folder or not rf_arms.is_game_folder(game_folder):
+        return [], ["Red Faction's folder (the one with maps1.vpp) wasn't found"]
+    if not _rf_original_mesh(arm_obj):
+        return [], ["The RF mesh isn't in the scene. Import the V3C first"]
+    colors = _arm_part_colors(arm_obj, objs)
+    if all(c is None for c in colors.values()):
+        return [], ["Your mesh has no faces on the arm bones yet. Copy weights first"]
+    # A part without faces of its own takes the next part's colour up the arm
+    order = list(rf_arms.PARTS)
+    for i, name in enumerate(order):
+        if colors[name] is None:
+            near = [colors[n] for n in order[i + 1:] + order[:i][::-1] if colors[n] is not None]
+            colors[name] = near[0]
+    jobs = {}
+    for _, files in sets:
+        for name, fname in zip(order, files):
+            jobs.setdefault(fname.lower(), (fname, name))
+    wanted = [os.path.splitext(f)[0] + suffix + '.tga' for f, _ in jobs.values()
+              for suffix in ('', '_red', '_blue')]
+    stock = rf_arms.read_game_files(game_folder, wanted)
+    written, problems = [], []
+    os.makedirs(folder, exist_ok=True)
+    for fname, part in jobs.values():
+        stem = os.path.splitext(fname)[0]
+        try:
+            base = rf_arms.decode_tga(stock[(stem + '.tga').lower()])
+            red = stock.get((stem + '_red.tga').lower())
+            blue = stock.get((stem + '_blue.tga').lower())
+            red = rf_arms.decode_tga(red) if red else None
+            blue = rf_arms.decode_tga(blue) if blue else None
+            if red is not None and (blue is None or red.shape != base.shape or blue.shape != base.shape):
+                red = blue = None
+        except (KeyError, ValueError) as e:
+            problems.append(f"{fname}: not found in the game's files" if isinstance(e, KeyError)
+                            else f"{fname}: {e}")
+            continue
+        for suffix, img in rf_arms.make_arm_texture(base, red, blue, colors[part], team).items():
+            out_name = stem + suffix + '.tga'
+            err = _write_rgba_tga(img, os.path.join(folder, out_name), False, resize_pow2=False)
+            if err:
+                problems.append(f"{out_name}: {err}")
+            else:
+                written.append(out_name)
+    return written, problems
+
+
+def _fp_arms_note(arm_obj, written):
+    """What else the written arm textures change: stock characters on other meshes
+    whose arms use the same files."""
+    mine = {screen for screen, _ in _fp_arm_sets(arm_obj)}
+    others = [c for c in rf_arms.characters_sharing(written) if c not in mine]
+    return f"These files are also the arms of {', '.join(others)}" if others else ""
+
+
+class RFCHAR_OT_MakeFPArms(bpy.types.Operator):
+    bl_idname = "rfchar.make_fp_arms"
+    bl_label = "Make First-Person Arms"
+    bl_description = (
+        "Write the textures of the arms you see in first person for this character: the stock hand, "
+        "forearm and upper-arm textures, repainted in your mesh's colours, with their red and blue "
+        "team versions. Put them in your mod next to the character's textures"
+    )
+    bl_options = {'REGISTER'}
+
+    directory: StringProperty(name="Folder", subtype='DIR_PATH',
+                              description="Where the arm textures are written")
+    game_folder: StringProperty(name="Red Faction", subtype='DIR_PATH',
+                                description="The game's folder (the one with maps1.vpp). The stock arm "
+                                            "textures are read from its .vpp files; nothing is changed there")
+    team: EnumProperty(
+        name="Team games",
+        items=[('SAME', "Same arms", "The red and blue team versions equal the normal one"),
+               ('TINT', "Red and blue cloth", "The cloth of the arms turns red or blue, as on stock characters")],
+        default='SAME',
+    )
+
+    def invoke(self, context, event):
+        if not self.directory:
+            remembered = _load_texture_folder() or context.scene.get('rf_texture_folder')
+            if remembered:
+                self.directory = remembered
+            elif bpy.data.filepath:
+                self.directory = os.path.join(os.path.dirname(bpy.data.filepath), 'rf_textures')
+        if not self.game_folder:
+            self.game_folder = _find_game_folder(_find_rf_armature(context))
+        return context.window_manager.invoke_props_dialog(self, width=440)
+
+    def draw(self, context):
+        layout = self.layout
+        arm_obj = _find_rf_armature(context)
+        for screen, files in (_fp_arm_sets(arm_obj) if arm_obj else []):
+            layout.label(text=f"{screen}: {', '.join(dict.fromkeys(files))}")
+        layout.prop(self, "directory")
+        layout.prop(self, "game_folder")
+        layout.prop(self, "team")
+
+    def execute(self, context):
+        arm_obj, objs, slots, _, note = _texture_panel_state(context)
+        if not arm_obj or not objs:
+            self.report({'ERROR'}, note or "No mesh to take colours from")
+            return {'CANCELLED'}
+        folder = bpy.path.abspath(self.directory) if self.directory else ""
+        if not folder:
+            self.report({'ERROR'}, "Pick a folder for the arm textures")
+            return {'CANCELLED'}
+        game = bpy.path.abspath(self.game_folder) if self.game_folder else _find_game_folder(arm_obj)
+        written, problems = _make_fp_arms(arm_obj, objs, folder, game, team=self.team)
+        for p in problems:
+            self.report({'WARNING'}, p)
+        if not written:
+            self.report({'ERROR'}, problems[0] if problems else "Nothing written")
+            return {'CANCELLED'}
+        _save_game_folder(game)
+        share = _fp_arms_note(arm_obj, written)
+        self.report({'INFO'}, f"Wrote {len(written)} first-person arm textures into {folder}"
+                              + (f". {share}" if share else ""))
+        return {'FINISHED'}
 
 
 class RFCHAR_OT_UseGameTextureNames(bpy.types.Operator):
@@ -8509,6 +8816,7 @@ class RFCHAR_PT_TexturesPanel(bpy.types.Panel):
         for ci, (screen, skin_name, skin) in enumerate(chars):
             if not skin:
                 box.label(text=f"{screen}: your names are used", icon='CHECKMARK')
+                _draw_fp_arms(box, screen)
                 continue
             n = _skin_texture_count(arm_obj, skin)
             names = [x['name'].lower() for x in slots[:n]]
@@ -8521,6 +8829,20 @@ class RFCHAR_PT_TexturesPanel(bpy.types.Panel):
                 box.label(text=f"Only {n} textures fit this skin", icon='ERROR')
             if not matches:
                 box.operator("rfchar.use_game_texture_names", icon='SORTALPHA').character = ci
+            _draw_fp_arms(box, screen)
+        if any(screen in rf_arms.FP_ARMS for screen, _, _ in chars):
+            box.operator("rfchar.make_fp_arms", icon=_icon('VIEW_PAN'))
+
+
+def _draw_fp_arms(layout, screen):
+    """The first-person arm textures a stock character uses, in a panel."""
+    files = rf_arms.FP_ARMS.get(screen)
+    if not files:
+        return
+    col = layout.column(align=True)
+    col.label(text="   First-person arms (also _red, _blue):")
+    for part, fname in zip(rf_arms.PARTS, files):
+        col.label(text=f"      {rf_arms.PART_LABELS[part]}:  {fname}")
 
 
 class RFCHAR_PT_ExportPanel(bpy.types.Panel):
@@ -8913,6 +9235,7 @@ _classes = (
     RFCHAR_OT_ReplaceTexture,
     RFCHAR_OT_ConvertTextures,
     RFCHAR_OT_UseGameTextureNames,
+    RFCHAR_OT_MakeFPArms,
     RFCHAR_OT_FindTextures,
     RFCHAR_OT_LoadRequiredAnims,
     RFCHAR_OT_AutoLoadFromMaster,
