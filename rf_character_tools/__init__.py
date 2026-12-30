@@ -1,7 +1,7 @@
 bl_info = {
     "name": "RF Character Tools (V3C/V3M/RFA)",
     "author": "RF VFX Tools",
-    "version": (1, 10, 5),
+    "version": (1, 12, 0),
     "blender": (4, 0, 0),
     "location": "File > Import/Export, 3D View > Sidebar > RF Character",
     "description": "Import and export Red Faction character meshes, animations, and rigs",
@@ -18,6 +18,8 @@ import traceback
 from bpy.props import StringProperty, BoolProperty, EnumProperty, IntProperty, CollectionProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from mathutils import Vector, Quaternion, Matrix
+
+from . import rf_fit
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -4411,16 +4413,15 @@ class RFCHAR_OT_ImportCustomMesh(bpy.types.Operator, ImportHelper):
         if new_meshes:
             _select_only(context, new_meshes, new_meshes[0])
         self.report({'INFO'}, f"Imported '{os.path.basename(filepath)}': {len(new_meshes)} part"
-                              f"{'s' if len(new_meshes) != 1 else ''} selected. Line them up with the "
-                              "RF mesh (Fit to RF Mesh), then Copy Weights")
+                              f"{'s' if len(new_meshes) != 1 else ''} selected. Next: Auto Setup")
         return {'FINISHED'}
 
 
 class RFCHAR_OT_FitToRFMesh(bpy.types.Operator):
     bl_idname = "rfchar.fit_to_rf_mesh"
     bl_label = "Fit to RF Mesh"
-    bl_description = ("Scale the selected parts together so they are as tall as the RF character, and "
-                      "stand them where it stands. Turning them to face the same way is up to you")
+    bl_description = ("Only scale the selected parts to the RF character's height and stand them on "
+                      "its spot, without turning them (Auto Align also turns them)")
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -4631,13 +4632,881 @@ class RFCHAR_OT_BindToArmature(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+#  AUTO SETUP: align, pose, weights and repair for a mesh of yours
+#  (the math lives in rf_fit.py; this part reads and writes Blender data)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _np_matrix(m):
+    import numpy as np
+    return np.array([list(row) for row in m], dtype=np.float64)
+
+
+def _to_arm_space(arm_obj, obj):
+    """Matrix taking obj's local coordinates into the armature's space."""
+    return arm_obj.matrix_world.inverted_safe() @ obj.matrix_world
+
+
+def _mesh_arrays(mesh, matrix):
+    """(vertices, triangles, vertex normals, edges) of a mesh, with vertices and
+    normals moved by matrix."""
+    import numpy as np
+    n = len(mesh.vertices)
+    co = np.empty(n * 3, dtype=np.float32)
+    mesh.vertices.foreach_get('co', co)
+    nrm = np.empty(n * 3, dtype=np.float32)
+    mesh.vertices.foreach_get('normal', nrm)
+    mesh.calc_loop_triangles()
+    tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices', tris)
+    edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get('vertices', edges)
+    M = _np_matrix(matrix)
+    verts = co.astype(np.float64).reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+    N = np.linalg.inv(M[:3, :3]).T
+    normals = nrm.astype(np.float64).reshape(-1, 3) @ N.T
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    return (verts, tris.astype(np.int64).reshape(-1, 3), normals,
+            edges.astype(np.int64).reshape(-1, 2))
+
+
+def _open_edges(mesh):
+    """Indices of the mesh's open edges: edges with a face on one side only."""
+    import numpy as np
+    if not len(mesh.edges) or not len(mesh.loops):
+        return np.zeros(0, dtype=np.int64)
+    li = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get('edge_index', li)
+    return np.flatnonzero(np.bincount(li, minlength=len(mesh.edges)) == 1)
+
+
+def _border_vertices(mesh):
+    """Indices of the vertices on the mesh's open edges."""
+    import numpy as np
+    open_edges = _open_edges(mesh)
+    if not len(open_edges):
+        return open_edges
+    ev = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get('vertices', ev)
+    return np.unique(ev.reshape(-1, 2)[open_edges])
+
+
+_ICONS = None
+
+
+def _icon(name, fallback='NONE'):
+    """name if this Blender has that icon, else fallback (a wrong icon name stops
+    a whole panel from drawing)."""
+    global _ICONS
+    if _ICONS is None:
+        try:
+            _ICONS = set(bpy.types.UILayout.bl_rna.functions['operator'].parameters['icon']
+                         .enum_items.keys())
+        except Exception:
+            _ICONS = set()
+    return name if (not _ICONS or name in _ICONS) else fallback
+
+
+def _read_rf_weights(obj, bone_names):
+    """Dense (vertices, bones) weights of obj for the RF bones, in bone_names order."""
+    import numpy as np
+    col = {name: i for i, name in enumerate(bone_names)}
+    gmap = {vg.index: col[vg.name] for vg in obj.vertex_groups if vg.name in col}
+    W = np.zeros((len(obj.data.vertices), len(bone_names)))
+    for v in obj.data.vertices:
+        for g in v.groups:
+            c = gmap.get(g.group)
+            if c is not None:
+                W[v.index, c] += g.weight
+    return W
+
+
+def _write_rf_weights(obj, W, bone_names, rows=None):
+    """Write dense weights into obj's RF bone vertex groups. With rows, only those
+    vertices change; otherwise every RF bone group is rebuilt."""
+    import numpy as np
+    if rows is None:
+        for name in bone_names:
+            vg = obj.vertex_groups.get(name)
+            if vg is not None:
+                obj.vertex_groups.remove(vg)
+        groups = [obj.vertex_groups.new(name=name) for name in bone_names]
+        rows = np.arange(len(W))
+    else:
+        groups = [obj.vertex_groups.get(name) or obj.vertex_groups.new(name=name)
+                  for name in bone_names]
+        rows = np.asarray(rows)
+        idx = [int(r) for r in rows]
+        for vg in groups:
+            vg.remove(idx)
+    sub = W[rows]
+    r, c = np.nonzero(sub > 0)
+    for ri, ci in zip(r, c):
+        groups[ci].add([int(rows[ri])], float(sub[ri, ci]), 'REPLACE')
+
+
+class _RFRig:
+    """The RF armature's bones and its imported mesh, in armature space."""
+
+    def __init__(self, arm_obj, original):
+        import numpy as np
+        self.arm = arm_obj
+        self.original = original
+        bones = list(arm_obj.data.bones)
+        self.bone_names = [b.name for b in bones]
+        index = {b.name: i for i, b in enumerate(bones)}
+        self.parents = np.array([index[b.parent.name] if b.parent else -1 for b in bones])
+        self.heads = np.array([list(b.head_local) for b in bones], dtype=np.float64)
+        self.tails = np.array([list(b.tail_local) for b in bones], dtype=np.float64)
+        self.W = _read_rf_weights(original, self.bone_names)
+        self.verts, self.tris, self.normals, _ = _mesh_arrays(
+            original.data, _to_arm_space(arm_obj, original))
+        self.h = rf_fit.height(self.verts)
+
+
+def _parts_points(arm_obj, objs, count=4000):
+    """Surface samples of all parts together, in armature space."""
+    import numpy as np
+    pts = []
+    total = sum(max(len(o.data.polygons), 1) for o in objs)
+    for o in objs:
+        v, t, _, _ = _mesh_arrays(o.data, _to_arm_space(arm_obj, o))
+        if not len(v):
+            continue
+        k = max(200, int(count * max(len(o.data.polygons), 1) / total))
+        pts.append(rf_fit.sample_surface(v, t, k, seed=len(pts))[0] if len(t) else v)
+    return np.vstack(pts) if pts else np.zeros((0, 3))
+
+
+def _source_armatures(objs, rf_arm):
+    """Armatures the parts came with (an FBX or glTF character's own rig)."""
+    out = []
+    for o in objs:
+        found = [m.object for m in o.modifiers if m.type == 'ARMATURE' and m.object]
+        p = o.parent
+        while p:
+            if p.type == 'ARMATURE':
+                found.append(p)
+            p = p.parent
+        for a in found:
+            if a != rf_arm and not a.get('rf_bones') and a not in out:
+                out.append(a)
+    return out
+
+
+def _hide_unused_rigs(context, rigs):
+    """Hide the rigs the parts came with once nothing uses them. Returns their names."""
+    hidden = []
+    for a in rigs:
+        used = any(o.parent == a or any(m.type == 'ARMATURE' and m.object == a for m in o.modifiers)
+                   for o in context.scene.objects if o.type == 'MESH')
+        if used:
+            continue
+        try:
+            a.hide_set(True)
+            hidden.append(a.name)
+        except RuntimeError:
+            pass
+    return hidden
+
+
+def _move_parts(arm_obj, objs, M):
+    """Apply an armature-space 4x4 (numpy) to the parts and to the rig they came
+    with; whatever hangs under another moved object follows it."""
+    A = arm_obj.matrix_world
+    Mm = Matrix([list(row) for row in M])
+    world = A @ Mm @ A.inverted_safe()
+    movers = list(objs) + _source_armatures(objs, arm_obj)
+
+    def follows(o):
+        p = o.parent
+        while p:
+            if p in movers:
+                return True
+            p = p.parent
+        return False
+
+    for o in [o for o in movers if not follows(o)]:
+        o.matrix_world = world @ o.matrix_world
+
+
+def _fit_note(res):
+    q = res['quality']
+    note = f"Fit: {round(q['mesh_close'] * 100)}% of your mesh on the RF one"
+    if res.get('ambiguous'):
+        note += ". Check it faces forward (-Y)"
+    return note
+
+
+def _auto_align(context, rig, objs):
+    pts = _parts_points(rig.arm, objs)
+    if len(pts) == 0:
+        raise ValueError("Your mesh has no vertices")
+    rf_pts = rf_fit.sample_surface(rig.verts, rig.tris, 4000)[0]
+    res = rf_fit.fit_rigid(pts, rf_pts)
+    _move_parts(rig.arm, objs, res['matrix'])
+    context.view_layer.update()
+    rig.arm['rf_fit_note'] = _fit_note(res)
+    return res
+
+
+def _armature_is_posed(arm_obj):
+    ident = Matrix.Identity(4)
+    for pb in arm_obj.pose.bones:
+        m = pb.matrix_basis
+        if any(abs(m[i][j] - ident[i][j]) > 1e-5 for i in range(4) for j in range(4)):
+            return True
+    return False
+
+
+def _clear_pose(arm_obj):
+    for pb in arm_obj.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+
+
+def _pose_transforms(rig):
+    """Per bone (A, c) of the armature's current pose, in armature space."""
+    import numpy as np
+    nb = len(rig.bone_names)
+    A = np.zeros((nb, 3, 3))
+    c = np.zeros((nb, 3))
+    for i, name in enumerate(rig.bone_names):
+        pb = rig.arm.pose.bones[name]
+        T = _np_matrix(pb.matrix @ rig.arm.data.bones[name].matrix_local.inverted())
+        A[i], c[i] = T[:3, :3], T[:3, 3]
+    return A, c
+
+
+def _apply_pose(context, rig, A, c):
+    """Pose the armature so each bone deforms by (A, c)."""
+    for i in rf_fit._bfs_order(rig.parents):
+        name = rig.bone_names[i]
+        T = Matrix.Identity(4)
+        for r in range(3):
+            for k in range(3):
+                T[r][k] = A[i][r][k]
+            T[r][3] = c[i][r]
+        pb = rig.arm.pose.bones[name]
+        pb.matrix = T @ rig.arm.data.bones[name].matrix_local
+        context.view_layer.update()
+
+
+def _match_pose(context, rig, objs, progress=None):
+    """Bend the RF armature's limbs to the parts' pose. Returns the bent bones."""
+    pts = _parts_points(rig.arm, objs, 6000)
+    fp = rf_fit.fit_pose(rig.heads, rig.tails, rig.parents, rig.verts, rig.W, pts, rig.h,
+                         rf_tris=rig.tris, stretch=False, progress=progress)
+    if fp['moved']:
+        A, c = rf_fit.bone_transforms(rig.heads, rig.parents, fp['deltas'])
+        if rig.arm.data.pose_position != 'POSE':
+            rig.arm.data.pose_position = 'POSE'
+        _apply_pose(context, rig, A, c)
+    return [(rig.bone_names[b], a) for b, a in fp['moved']]
+
+
+def _fit_limbs(rig, objs, adjust=True, progress=None):
+    """Work out how the RF skeleton has to change to lie in the parts: limbs bent
+    to their pose and, with adjust, limbs made longer or shorter and the hips
+    moved to where the parts' legs join. Nothing in the scene changes; Copy
+    Weights uses the result and then brings your mesh back onto the real
+    skeleton, which is what changes your mesh's proportions.
+
+    Returns (bent [(bone, degrees)], lengths [(bone, factor for your mesh)],
+    upper body move for your mesh as a share of the height, (A, c) or None)."""
+    pts = _parts_points(rig.arm, objs, 6000)
+    stance = None
+    if adjust:
+        dense = _parts_points(rig.arm, objs, 40000)
+        if len(dense) >= 1000:
+            stance = rf_fit.leg_stance(
+                dense, rf_fit.sample_surface(rig.verts, rig.tris, 40000, seed=8)[0], rig.h)
+    fp = rf_fit.fit_pose(rig.heads, rig.tails, rig.parents, rig.verts, rig.W, pts, rig.h,
+                         rf_tris=rig.tris, stretch=adjust, stance=stance, progress=progress)
+    bent = [(rig.bone_names[b], a) for b, a in fp['moved']]
+    # The RF limb was stretched by f to reach your mesh's, so your mesh's limb
+    # changes by 1/f when it is brought back to the real skeleton
+    lengths = [(rig.bone_names[b], 1.0 / f) for b, f in fp['stretched']]
+    moved = -stance['shift'] / rig.h if stance else 0.0
+    if not bent and not lengths and not stance:
+        return bent, lengths, moved, None
+    return bent, lengths, moved, rf_fit.bone_transforms(
+        rig.heads, rig.parents, fp['deltas'], fp['scales'], fp['axes'], fp['shift'])
+
+
+def _nearest_on_surface(verts, tris, points):
+    """(closest points, triangle index, surface normals) from a BVH of the surface."""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    bvh = BVHTree.FromPolygons([tuple(p) for p in verts], [tuple(int(i) for i in t) for t in tris],
+                               all_triangles=True)
+    n = len(points)
+    closest = np.zeros((n, 3))
+    tri = np.zeros(n, dtype=np.int64)
+    normal = np.zeros((n, 3))
+    for i, p in enumerate(points):
+        hit = bvh.find_nearest(Vector(p))
+        if hit[0] is None:
+            continue
+        closest[i] = hit[0]
+        normal[i] = hit[1]
+        tri[i] = hit[2]
+    return closest, tri, normal
+
+
+def _set_part_coords(arm_obj, obj, fn):
+    """Move obj's vertices (and every shape key) through fn, which takes and
+    returns armature-space points."""
+    import numpy as np
+    M = _np_matrix(_to_arm_space(arm_obj, obj))
+    Minv = np.linalg.inv(M)
+    me = obj.data
+
+    def through(co):
+        p = co.astype(np.float64).reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        q = fn(p)
+        return (q @ Minv[:3, :3].T + Minv[:3, 3]).ravel().astype(np.float32)
+
+    n = len(me.vertices)
+    if me.shape_keys:
+        for kb in me.shape_keys.key_blocks:
+            co = np.empty(n * 3, dtype=np.float32)
+            kb.data.foreach_get('co', co)
+            kb.data.foreach_set('co', through(co))
+    co = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get('co', co)
+    me.vertices.foreach_set('co', through(co))
+    me.update()
+
+
+def _offset_part_coords(arm_obj, obj, idx, delta):
+    """Shift the vertices idx of obj (and of its shape keys) by delta, given in
+    armature space."""
+    import numpy as np
+    M = _np_matrix(_to_arm_space(arm_obj, obj))
+    local = (np.asarray(delta) @ np.linalg.inv(M[:3, :3]).T).astype(np.float32)
+    me = obj.data
+    n = len(me.vertices)
+    blocks = list(me.shape_keys.key_blocks) if me.shape_keys else []
+    for data in [kb.data for kb in blocks] + [me.vertices]:
+        co = np.empty(n * 3, dtype=np.float32)
+        data.foreach_get('co', co)
+        co = co.reshape(-1, 3)
+        co[idx] += local
+        data.foreach_set('co', co.ravel())
+    me.update()
+
+
+def _copy_weights(context, rig, objs, transforms=None, max_gap=0.05, rigid_small_parts=True,
+                  clean_old_rig=True, progress=None):
+    """Bind the parts and give them weights from the RF mesh's surface.
+
+    All parts are handled as one mesh, with vertices that sit on each other
+    counted as one, so both sides of every seam (between parts, or along split UV
+    edges) get the same weights and can't come apart in game. With transforms
+    (per bone (A, c): the RF skeleton bent or stretched to your mesh), the RF
+    mesh is read in that shape and your parts are then moved back onto the real
+    skeleton. Returns totals: matched, filled, rigid parts, old groups removed."""
+    import numpy as np
+    totals = {'matched': 0, 'filled': 0, 'rigid_parts': 0, 'removed_groups': 0, 'verts': 0}
+    src = rig.verts
+    A = c = None
+    if transforms is not None:
+        A, c = transforms
+        src = rf_fit.deform(rig.verts, rig.W, A, c)
+    parts = []
+    offset = 0
+    for o in objs:
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        totals['removed_groups'] += _bind_to_armature(o, rig.arm, clean_old_rig)
+        v, _, nrm, edges = _mesh_arrays(o.data, _to_arm_space(rig.arm, o))
+        if len(v):
+            parts.append((o, v, nrm, edges + offset))
+            offset += len(v)
+    if not parts:
+        return totals
+    if progress:
+        progress(1, 4)
+    V = np.vstack([p[1] for p in parts])
+    labels, Vw, Nw, Ew = rf_fit.weld(V, np.vstack([p[2] for p in parts]),
+                                     np.vstack([p[3] for p in parts]), 1e-4 * rig.h)
+    closest, tri, snrm = _nearest_on_surface(src, rig.tris, Vw)
+    if progress:
+        progress(2, 4)
+    Ww, _, st = rf_fit.transfer_weights(
+        rig.W, src, rig.tris, tri, closest, snrm, Vw, Nw, Ew, rig.h,
+        max_gap=max_gap, rigid_size=0.08 if rigid_small_parts else 0.0)
+    W = Ww[labels]
+    if progress:
+        progress(3, 4)
+    offset = 0
+    for o, v, _, _ in parts:
+        Wo = W[offset:offset + len(v)]
+        offset += len(v)
+        _write_rf_weights(o, Wo, rig.bone_names)
+        if A is not None:
+            _set_part_coords(rig.arm, o, lambda p, Wo=Wo: rf_fit.undeform(p, Wo, A, c))
+    totals['matched'] = st['matched']
+    totals['filled'] = st['filled'] + st['unmatched_parts_vertices']
+    totals['rigid_parts'] = st['rigid_parts']
+    totals['verts'] = len(V)
+    return totals
+
+
+def _seal_parts(context, rig, objs, gap=0.0025, join=True, fill_sides=0):
+    """Close the gaps between and inside the parts: vertices on open borders that
+    lie within gap (share of the character's height) of each other become one.
+    With join the parts are first made one mesh, so borders of different parts
+    merge too (and shade smoothly); otherwise they are moved onto each other.
+    With fill_sides, holes of up to that many edges get a face.
+    Returns (parts, counts)."""
+    import bmesh
+    import numpy as np
+    stats = {'joined': 0, 'welded': 0, 'snapped': 0, 'filled': 0, 'open_edges': 0}
+    objs = list(objs)
+    tol = gap * rig.h
+    if join and len(objs) > 1:
+        keep = max(objs, key=lambda o: len(o.data.vertices))
+        count = len(objs)
+        try:
+            _select_only(context, objs, keep)
+            if 'FINISHED' in bpy.ops.object.join():
+                stats['joined'] = count
+                objs = [keep]
+        except RuntimeError:
+            pass
+    for o in objs:
+        M = _np_matrix(_to_arm_space(rig.arm, o))
+        scale = abs(float(np.linalg.det(M[:3, :3]))) ** (1.0 / 3.0) or 1.0
+        me = o.data
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        changed = False
+        border = [v for v in bm.verts if any(e.is_boundary for e in v.link_edges)]
+        before = len(bm.verts)
+        if len(border) > 1:
+            bmesh.ops.remove_doubles(bm, verts=border, dist=tol / scale)
+            if len(bm.verts) != before:
+                stats['welded'] += before - len(bm.verts)
+                changed = True
+        if fill_sides:
+            edges = [e for e in bm.edges if e.is_boundary]
+            faces = len(bm.faces)
+            if edges:
+                bmesh.ops.holes_fill(bm, edges=edges, sides=fill_sides)
+            if len(bm.faces) != faces:
+                stats['filled'] += len(bm.faces) - faces
+                changed = True
+        if changed:
+            bm.to_mesh(me)
+            me.update()
+        bm.free()
+
+    if len(objs) > 1:
+        # Parts kept apart: put the borders that meet exactly on each other
+        chunks = []
+        for o in objs:
+            b = _border_vertices(o.data)
+            if len(b):
+                chunks.append((o, b, _mesh_arrays(o.data, _to_arm_space(rig.arm, o))[0][b]))
+        if len(chunks) > 1:
+            P = np.vstack([ch[2] for ch in chunks])
+            labels = rf_fit.coincident_groups(P, tol)
+            k = int(labels.max()) + 1
+            cnt = np.bincount(labels, minlength=k)
+            mean = np.stack([np.bincount(labels, weights=P[:, a], minlength=k)
+                             for a in range(3)], axis=1) / cnt[:, None]
+            target = mean[labels]
+            move = (cnt[labels] > 1) & (np.linalg.norm(target - P, axis=1) > 1e-7 * rig.h)
+            off = 0
+            for o, b, v in chunks:
+                m = move[off:off + len(b)]
+                if m.any():
+                    _offset_part_coords(rig.arm, o, b[m], (target[off:off + len(b)] - v)[m])
+                    stats['snapped'] += int(m.sum())
+                off += len(b)
+    stats['open_edges'] = int(sum(len(_open_edges(o.data)) for o in objs))
+    return objs, stats
+
+
+def _seal_note(st):
+    bits = []
+    if st['joined']:
+        bits.append(f"joined {st['joined']} parts")
+    if st['welded']:
+        bits.append(f"merged {st['welded']} border vertices")
+    if st['snapped']:
+        bits.append(f"moved {st['snapped']} border vertices onto each other")
+    if st['filled']:
+        bits.append(f"filled {st['filled']} holes")
+    note = "Sealed: " + (", ".join(bits) if bits else "no gaps within reach")
+    if st['open_edges']:
+        note += f". {st['open_edges']} open edges left"
+    return note
+
+
+def _unify_seam_weights(rig, objs):
+    """Give vertices that sit on each other the same weights (their average), so
+    seams between parts and along split edges can't open when the character
+    moves. Returns the number of vertices changed."""
+    import numpy as np
+    parts = []
+    for o in objs:
+        W = _read_rf_weights(o, rig.bone_names)
+        if len(W) and W.any():
+            parts.append((o, W, _mesh_arrays(o.data, _to_arm_space(rig.arm, o))[0]))
+    if not parts:
+        return 0
+    V = np.vstack([p[2] for p in parts])
+    W = np.vstack([p[1] for p in parts])
+    labels = rf_fit.coincident_groups(V, 1e-4 * rig.h)
+    k = int(labels.max()) + 1
+    cnt = np.bincount(labels, minlength=k)
+    if (cnt <= 1).all():
+        return 0
+    mean = np.zeros((k, W.shape[1]))
+    np.add.at(mean, labels, W)
+    mean = rf_fit.limit_weights(mean / cnt[:, None])
+    target = mean[labels]
+    differ = (cnt[labels] > 1) & (np.abs(target - W).max(axis=1) > 2e-3)
+    fixed = 0
+    off = 0
+    for o, Wo, v in parts:
+        rows = np.flatnonzero(differ[off:off + len(v)])
+        if len(rows):
+            _write_rf_weights(o, target[off:off + len(v)], rig.bone_names, rows=rows)
+            fixed += len(rows)
+        off += len(v)
+    return fixed
+
+
+def _flip_inside_out(context, rig, objs, h):
+    """Flip the faces of loose parts whose faces point into the RF mesh instead of
+    out of it. Returns the parts flipped."""
+    import numpy as np
+    flipped = []
+    for o in objs:
+        me = o.data
+        v, t, _, edges = _mesh_arrays(me, _to_arm_space(rig.arm, o))
+        if not len(me.polygons):
+            continue
+        labels = rf_fit.islands(len(v), edges)
+        n = len(me.polygons)
+        centers = np.empty(n * 3, dtype=np.float32)
+        me.polygons.foreach_get('center', centers)
+        pn = np.empty(n * 3, dtype=np.float32)
+        me.polygons.foreach_get('normal', pn)
+        centers, pn = centers.astype(np.float64), pn.astype(np.float64)
+        M = _np_matrix(_to_arm_space(rig.arm, o))
+        centers = centers.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        pn = pn.reshape(-1, 3) @ np.linalg.inv(M[:3, :3])
+        pn /= np.maximum(np.linalg.norm(pn, axis=1, keepdims=True), 1e-12)
+        closest, _, snrm = _nearest_on_surface(rig.verts, rig.tris, centers)
+        snrm /= np.maximum(np.linalg.norm(snrm, axis=1, keepdims=True), 1e-12)
+        near = np.linalg.norm(centers - closest, axis=1) <= 0.05 * h
+        opposite = np.einsum('ij,ij->i', pn, snrm) < -0.2
+        first_vert = np.array([p.vertices[0] for p in me.polygons])
+        face_island = labels[first_vert]
+        flip = np.zeros(n, dtype=bool)
+        for lab in np.unique(face_island):
+            f = face_island == lab
+            close = f & near
+            if close.sum() >= 10 and opposite[close].mean() >= 0.7:
+                flip |= f
+        if not flip.any():
+            continue
+        # Select just the faces to flip (their vertices and edges too, so Edit Mode
+        # doesn't widen or drop the selection)
+        vsel = np.zeros(len(me.vertices), dtype=bool)
+        for p in np.flatnonzero(flip):
+            vsel[list(me.polygons[int(p)].vertices)] = True
+        ev = np.empty(len(me.edges) * 2, dtype=np.int32)
+        me.edges.foreach_get('vertices', ev)
+        ev = ev.reshape(-1, 2)
+        me.vertices.foreach_set('select', vsel.tolist())
+        me.edges.foreach_set('select', (vsel[ev[:, 0]] & vsel[ev[:, 1]]).tolist())
+        me.polygons.foreach_set('select', flip.tolist())
+        _select_only(context, [o], o)
+        bpy.ops.object.mode_set(mode='EDIT')
+        context.tool_settings.mesh_select_mode = (False, False, True)
+        bpy.ops.mesh.flip_normals()
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        flipped.append(o.name)
+    return flipped
+
+
+def _clean_geometry(objs, h):
+    """Delete loose vertices and edges (no faces) and collapse zero-size faces.
+    Returns (loose removed, degenerate collapsed)."""
+    import bmesh
+    loose = degenerate = 0
+    for o in objs:
+        me = o.data
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        lv = [v for v in bm.verts if not v.link_faces]
+        le = [e for e in bm.edges if not e.link_faces]
+        changed = False
+        if le:
+            bmesh.ops.delete(bm, geom=le, context='EDGES')
+            changed = True
+        lv = [v for v in bm.verts if v.is_valid and not v.link_faces]
+        if lv:
+            bmesh.ops.delete(bm, geom=lv, context='VERTS')
+            changed = True
+        loose += len(lv) + len(le)
+        tiny = [f for f in bm.faces if f.calc_area() < (1e-5 * h) ** 2]
+        if tiny:
+            before = len(bm.faces)
+            bmesh.ops.dissolve_degenerate(bm, dist=1e-5 * h, edges=list(bm.edges))
+            degenerate += max(0, before - len(bm.faces))
+            changed = True
+        if changed:
+            bm.to_mesh(me)
+            me.update()
+        bm.free()
+    return loose, degenerate
+
+
+def _repair_weights(rig, objs):
+    """Fill vertices with no weight from their neighbours, keep 4 bones each, and
+    give vertices that sit on each other the same weights.
+    Returns (filled, limited, seam vertices matched)."""
+    import numpy as np
+    filled = limited = 0
+    names = set(rig.bone_names)
+    for o in objs:
+        W = _read_rf_weights(o, rig.bone_names)
+        if not W.any():
+            continue
+        v, _, _, edges = _mesh_arrays(o.data, _to_arm_space(rig.arm, o))
+        W2, n = rf_fit.fill_unweighted(W, v, edges)
+        if n:
+            rows = np.flatnonzero(W.sum(axis=1) <= 1e-6)
+            _write_rf_weights(o, W2, rig.bone_names, rows=rows)
+            filled += n
+        limited += _clean_rf_weights(o, names)[0]
+    return filled, limited, _unify_seam_weights(rig, objs)
+
+
+def _mesh_report(rig, objs):
+    """Problems left after the repairs: list of (level, text), and the vertices to
+    select per part."""
+    import numpy as np
+    out = []
+    select = {}
+    for o in objs:
+        o.data.calc_loop_triangles()
+    tris = sum(len(o.data.loop_triangles) for o in objs)
+    out.append(('INFO', f"{len(objs)} part{'s' if len(objs) != 1 else ''}, "
+                        f"{sum(len(o.data.vertices) for o in objs)} vertices, {tris} triangles"))
+    no_uv = [o.name for o in objs if not o.data.uv_layers]
+    if no_uv:
+        out.append(('ERROR', f"No UV map on {', '.join(no_uv[:3])}: textures can't map"))
+    keys = [o.name for o in objs if o.data.shape_keys]
+    if keys:
+        out.append(('INFO', f"Shape keys on {', '.join(keys[:3])}: the current mix is exported"))
+    empty = bleed = 0
+    for o in objs:
+        W = _read_rf_weights(o, rig.bone_names)
+        v, _, _, _ = _mesh_arrays(o.data, _to_arm_space(rig.arm, o))
+        none = W.sum(axis=1) <= 1e-6
+        bad = rf_fit.weight_bleed(W, v, rig.heads, rig.tails, rig.h) if W.any() else none & False
+        empty += int(none.sum())
+        bleed += int(bad.sum())
+        sel = np.flatnonzero(none | bad)
+        if len(sel):
+            select[o] = sel
+    open_edges = int(sum(len(_open_edges(o.data)) for o in objs))
+    if open_edges:
+        out.append(('INFO', f"{open_edges} open edges (borders with nothing joined on). Seal Gaps "
+                            "closes gaps between parts; hair cards and open sleeves are fine"))
+    if empty:
+        out.append(('ERROR', f"{empty} vertices still have no bone weight"))
+    if bleed:
+        out.append(('WARNING', f"{bleed} vertices follow a bone far from them (e.g. a leg "
+                               "pulling the other leg). Selected: paint them in Weight Paint"))
+    return out, select
+
+
+def _select_vertices(context, select):
+    if not select:
+        return
+    for o, idx in select.items():
+        me = o.data
+        me.vertices.foreach_set('select', [False] * len(me.vertices))
+        me.edges.foreach_set('select', [False] * len(me.edges))
+        me.polygons.foreach_set('select', [False] * len(me.polygons))
+        for i in idx:
+            me.vertices[int(i)].select = True
+        me.update()
+    objs = list(select)
+    _select_only(context, objs, objs[0])
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+        context.tool_settings.mesh_select_mode = (True, False, False)
+    except Exception:
+        pass
+
+
+def _setup_context(op, context):
+    """(rig, parts) for the auto-setup operators, or None after reporting why."""
+    arm_obj = _find_rf_armature(context)
+    original = _rf_original_mesh(arm_obj)
+    if not arm_obj or not original:
+        op.report({'ERROR'}, "The RF mesh isn't in the scene. Import the V3C first")
+        return None
+    targets = _custom_mesh_targets(context)
+    if not targets:
+        op.report({'ERROR'}, "Select your mesh parts first (not the RF mesh)")
+        return None
+    if context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    # A rig the mesh came with may hold it in a pose (an imported animation). The
+    # mesh's own vertices are in its bind pose, and that is what gets fitted, so
+    # show it that way
+    own_rigs = [a for a in _source_armatures(targets, arm_obj) if a.data.pose_position != 'REST']
+    for a in own_rigs:
+        a.data.pose_position = 'REST'
+    if own_rigs:
+        context.view_layer.update()
+    return _RFRig(arm_obj, original), targets
+
+
+class _Progress:
+    def __init__(self, context, steps):
+        self.wm = context.window_manager
+        self.steps = max(steps, 1)
+        self.wm.progress_begin(0, 100)
+        self.step = 0
+
+    def stage(self, i):
+        self.step = i
+        self.wm.progress_update(int(100 * i / self.steps))
+
+    def sub(self, k, n):
+        self.wm.progress_update(int(100 * (self.step + k / max(n, 1)) / self.steps))
+
+    def end(self):
+        self.wm.progress_end()
+
+
+class _AnimationOff:
+    """Take the active animation off the armature for the duration, so a pose set
+    by hand or by Match Pose isn't overwritten."""
+
+    def __init__(self, arm_obj):
+        self.ad = arm_obj.animation_data
+        self.action = self.ad.action if self.ad else None
+
+    def __enter__(self):
+        if self.action:
+            self.ad.action = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.action:
+            self.ad.action = self.action
+        return False
+
+
+class RFCHAR_OT_AutoAlign(bpy.types.Operator):
+    bl_idname = "rfchar.auto_align"
+    bl_label = "Auto Align"
+    bl_description = ("Turn, scale and move the selected parts so they sit on the RF character: "
+                      "finds which way is up and which way it faces, even if it was lying down "
+                      "or made in centimetres or inches")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        setup = _setup_context(self, context)
+        if not setup:
+            return {'CANCELLED'}
+        rig, targets = setup
+        try:
+            with _RestPose(rig.arm):
+                res = _auto_align(context, rig, targets)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        self.report({'WARNING'} if res['ambiguous'] else {'INFO'},
+                    f"Scaled by {res['scale']:.3f}. {_fit_note(res)}")
+        return {'FINISHED'}
+
+
+class RFCHAR_OT_TurnParts(bpy.types.Operator):
+    bl_idname = "rfchar.turn_parts"
+    bl_label = "Turn"
+    bl_description = "Turn the selected parts about the RF character's spot"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    angle: bpy.props.FloatProperty(name="Angle", default=180.0)
+
+    def execute(self, context):
+        import numpy as np
+        setup = _setup_context(self, context)
+        if not setup:
+            return {'CANCELLED'}
+        rig, targets = setup
+        lo, hi = rig.verts.min(axis=0), rig.verts.max(axis=0)
+        spot = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, 0.0])
+        M = np.eye(4)
+        M[:3, :3] = rf_fit.rot_z(math.radians(self.angle))
+        M[:3, 3] = spot - M[:3, :3] @ spot
+        _move_parts(rig.arm, targets, M)
+        return {'FINISHED'}
+
+
+class RFCHAR_OT_MatchPose(bpy.types.Operator):
+    bl_idname = "rfchar.match_pose"
+    bl_label = "Match Pose"
+    bl_description = ("Bend the RF armature's arms, legs and head to your mesh's pose (T-pose, "
+                      "arms down...). Align first. Fix any limb by hand in Pose Mode, then Copy "
+                      "Weights: it moves your mesh into the RF pose")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        setup = _setup_context(self, context)
+        if not setup:
+            return {'CANCELLED'}
+        rig, targets = setup
+        prog = _Progress(context, 1)
+        try:
+            with _AnimationOff(rig.arm):
+                rig.arm.data.pose_position = 'POSE'
+                _clear_pose(rig.arm)
+                context.view_layer.update()
+                moved = _match_pose(context, rig, targets, progress=prog.sub)
+            if rig.arm.animation_data and rig.arm.animation_data.action:
+                # The pose has to stay; the animation would replace it
+                rig.arm.animation_data.action = None
+        finally:
+            prog.end()
+        if not moved:
+            self.report({'INFO'}, "Your mesh's pose already matches the RF one")
+        else:
+            bent = ", ".join(f"{n} {round(a)}°" for n, a in moved[:6])
+            self.report({'INFO'}, f"Bent {bent}. Check it, then Copy Weights from RF Mesh")
+        return {'FINISHED'}
+
+
+_POSE_ITEMS = [
+    ('AUTO', "Auto", "Use the armature's pose if you posed it (Match Pose), else the rest pose"),
+    ('REST', "Rest pose", "Your mesh matches the RF character's rest pose"),
+    ('CURRENT', "Current pose", "Your mesh matches the armature's current pose; it is moved into the "
+                                "RF rest pose afterwards"),
+]
+
+
 class RFCHAR_OT_TransferWeights(bpy.types.Operator):
     bl_idname = "rfchar.transfer_weights"
     bl_label = "Copy Weights from RF Mesh"
     bl_description = (
         "Bind the selected meshes to the RF armature and copy the RF character's bone weights onto "
-        "them from the nearest point of its surface. Line your mesh up with the RF mesh first. "
-        "Works on several parts at once; the RF mesh must still be in the scene (it can be hidden)"
+        "them from the nearest matching point of its surface. Spots far from the RF mesh (capes, "
+        "coats) or facing away from it (inside of an arm) take weights from the nearest attached "
+        "spot of your mesh instead. Works with shape keys, and on several parts at once"
     )
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -4651,68 +5520,341 @@ class RFCHAR_OT_TransferWeights(bpy.types.Operator):
         name="Limit to 4 bones",
         description="Keep the 4 strongest RF bones per vertex and normalize, the way the game uses them",
         default=True,
+        options={'HIDDEN'},
     )
+    max_gap: bpy.props.FloatProperty(
+        name="Max gap", subtype='PERCENTAGE', min=0.5, max=50.0, default=5.0,
+        description="How far (share of the character's height) a spot of your mesh may be from the "
+                    "RF surface and still copy from it directly",
+    )
+    rigid_small_parts: BoolProperty(
+        name="Rigid small parts",
+        description="Loose pieces smaller than 8% of the height (buttons, eyes, armour plates) move "
+                    "with a single bone instead of bending",
+        default=True,
+    )
+    pose: EnumProperty(name="Pose", items=_POSE_ITEMS, default='AUTO')
+
+    def execute(self, context):
+        setup = _setup_context(self, context)
+        if not setup:
+            return {'CANCELLED'}
+        rig, targets = setup
+        posed = self.pose == 'CURRENT' or (
+            self.pose == 'AUTO' and rig.arm.data.pose_position == 'POSE'
+            and not (rig.arm.animation_data and rig.arm.animation_data.action)
+            and _armature_is_posed(rig.arm))
+        prog = _Progress(context, 1)
+        old_rigs = _source_armatures(targets, rig.arm) if self.clean_old_rig else []
+        try:
+            with _AnimationOff(rig.arm):
+                context.view_layer.update()
+                t = _copy_weights(context, rig, targets,
+                                  transforms=_pose_transforms(rig) if posed else None,
+                                  max_gap=self.max_gap / 100.0,
+                                  rigid_small_parts=self.rigid_small_parts,
+                                  clean_old_rig=self.clean_old_rig, progress=prog.sub)
+                if posed:
+                    _clear_pose(rig.arm)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        finally:
+            prog.end()
+        _hide_unused_rigs(context, old_rigs)
+        context.view_layer.update()
+        _select_only(context, targets, targets[-1])
+
+        names = ", ".join(o.name for o in targets[:3]) + ("..." if len(targets) > 3 else "")
+        msg = f"Copied RF weights onto {names}"
+        if t['filled']:
+            msg += f"; {t['filled']} vertices took them from nearby spots"
+        if t['rigid_parts']:
+            msg += f"; {t['rigid_parts']} small parts made rigid"
+        if t['removed_groups']:
+            msg += f"; removed {t['removed_groups']} old vertex groups"
+        if posed:
+            msg += ". Your mesh is now in the RF rest pose"
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class RFCHAR_OT_RepairMesh(bpy.types.Operator):
+    bl_idname = "rfchar.repair_mesh"
+    bl_label = "Check & Repair"
+    bl_description = ("Check your parts and fix what can be fixed: loose vertices, zero-size faces, "
+                      "parts that are inside out, vertices with no weight, more than 4 bones. "
+                      "What's left is reported and selected")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    clean_geometry: BoolProperty(name="Remove loose and zero-size geometry", default=True)
+    fix_inside_out: BoolProperty(name="Flip inside-out parts", default=True,
+                                 description="Flip loose parts whose faces point into the body. "
+                                             "Line your mesh up with the RF mesh first")
+    fix_weights: BoolProperty(name="Fill missing weights, limit to 4 bones", default=True)
 
     def execute(self, context):
         arm_obj = _find_rf_armature(context)
-        if not arm_obj:
-            self.report({'ERROR'}, "No RF armature found")
+        original = _rf_original_mesh(arm_obj)
+        if not arm_obj or not original:
+            self.report({'ERROR'}, "The RF mesh isn't in the scene. Import the V3C first")
             return {'CANCELLED'}
-
-        source = _rf_original_mesh(arm_obj)
-        if not source:
-            self.report({'ERROR'}, "The RF mesh isn't in the scene. Re-import the V3C, "
-                                   "or use Bind with Auto Weights")
-            return {'CANCELLED'}
-
-        targets = _custom_mesh_targets(context)
+        targets = [o for o in _weight_check_meshes(context, arm_obj) if not o.get('rf_original_mesh')]
         if not targets:
-            self.report({'ERROR'}, "Select your mesh first (the RF mesh itself can't be the target)")
+            self.report({'ERROR'}, "Select your mesh parts first")
             return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+        rig = _RFRig(arm_obj, original)
+        lines = _repair(context, rig, targets, self.clean_geometry, self.fix_inside_out,
+                        self.fix_weights)
+        _report_lines(self, lines)
+        return {'FINISHED'}
 
-        bone_names = {b.name for b in arm_obj.data.bones}
-        # A source hidden in the viewport isn't evaluated, so the transfer would read nothing
-        source_hidden = source.hide_viewport
-        source.hide_viewport = False
-        removed_groups = 0
-        empty = 0
-        try:
-            with _RestPose(arm_obj):
-                for t in targets:
-                    removed_groups += _bind_to_armature(t, arm_obj, self.clean_old_rig)
-                    for vg in source.vertex_groups:
-                        if vg.name not in t.vertex_groups:
-                            t.vertex_groups.new(name=vg.name)
 
-                    dt = t.modifiers.new(name='RF_WeightTransfer', type='DATA_TRANSFER')
-                    dt.object = source
-                    dt.use_vert_data = True
-                    dt.data_types_verts = {'VGROUP_WEIGHTS'}
-                    dt.vert_mapping = 'POLYINTERP_NEAREST'
-                    dt.layers_vgroup_select_src = 'ALL'
-                    dt.layers_vgroup_select_dst = 'NAME'
-                    dt.mix_mode = 'REPLACE'
-                    dt.mix_factor = 1.0
+def _repair(context, rig, targets, clean_geometry=True, fix_inside_out=True, fix_weights=True):
+    lines = []
+    with _RestPose(rig.arm):
+        if clean_geometry:
+            loose, deg = _clean_geometry(targets, rig.h)
+            if loose or deg:
+                lines.append(('INFO', f"Removed {loose} loose vertices/edges, {deg} zero-size faces"))
+        if fix_inside_out:
+            flipped = _flip_inside_out(context, rig, targets, rig.h)
+            if flipped:
+                lines.append(('INFO', f"Flipped inside-out parts on {', '.join(flipped[:3])}"))
+        if fix_weights:
+            filled, limited, seams = _repair_weights(rig, targets)
+            if filled or limited:
+                lines.append(('INFO', f"Filled {filled} unweighted vertices, limited {limited} to 4 bones"))
+            if seams:
+                lines.append(('INFO', f"Gave {seams} seam vertices matching weights (no cracks in game)"))
+        report, select = _mesh_report(rig, targets)
+    lines += report
+    _select_only(context, targets, targets[-1])
+    _select_vertices(context, select)
+    return lines
 
-                    _select_only(context, [t], t)
-                    bpy.ops.object.modifier_move_to_index(modifier=dt.name, index=0)
-                    bpy.ops.object.modifier_apply(modifier=dt.name)
 
-                    if self.limit_weights:
-                        empty += _clean_rf_weights(t, bone_names)[1]
-        finally:
-            source.hide_viewport = source_hidden
+def _report_lines(op, lines):
+    worst = 'INFO'
+    for level, _ in lines:
+        if level == 'ERROR' or (level == 'WARNING' and worst == 'INFO'):
+            worst = level
+    print("\n=== RF Character: your mesh ===")
+    for level, text in lines:
+        print(f"  {level:7s} {text}")
+    for level, text in lines:
+        op.report({level}, text)
+    errors = sum(1 for level, _ in lines if level == 'ERROR')
+    warnings = sum(1 for level, _ in lines if level == 'WARNING')
+    if worst == 'INFO':
+        op.report({'INFO'}, "Done: your mesh is ready to export")
+    else:
+        op.report({worst}, f"Done: {errors} problem{'s' if errors != 1 else ''}, "
+                           f"{warnings} warning{'s' if warnings != 1 else ''} (see Info log). "
+                           "Problem vertices are selected")
+
+
+def _percent(factor):
+    return f"{(factor - 1.0) * 100:+.0f}%"
+
+
+class RFCHAR_OT_SealGaps(bpy.types.Operator):
+    bl_idname = "rfchar.seal_gaps"
+    bl_label = "Seal Gaps"
+    bl_description = ("Close the gaps of the selected parts: vertices on open borders that lie close "
+                      "together become one, between parts too, so nothing opens up when the "
+                      "character moves. Open edges that are left get selected")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    gap: bpy.props.FloatProperty(
+        name="Gap", subtype='PERCENTAGE', min=0.01, max=5.0, default=0.25, precision=2,
+        description="Border vertices closer together than this (share of the character's height) "
+                    "are merged. Raise it for wider gaps; too high closes real openings",
+    )
+    join_parts: BoolProperty(
+        name="Join parts into one mesh", default=True,
+        description="Join the selected parts first, so the borders between them become shared "
+                    "vertices and shade smoothly. Off: parts stay separate and their borders are "
+                    "only moved onto each other",
+    )
+    fill_holes: BoolProperty(
+        name="Fill small holes", default=False,
+        description="Put a face over holes that are left. The new faces have no useful UVs, so "
+                    "check where they ended up",
+    )
+    fill_sides: IntProperty(
+        name="Up to", min=3, max=64, default=8,
+        description="Largest hole to fill, in edges",
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=320)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "gap")
+        col.prop(self, "join_parts")
+        row = col.row(align=True)
+        row.prop(self, "fill_holes")
+        sub = row.row()
+        sub.enabled = self.fill_holes
+        sub.prop(self, "fill_sides")
+
+    def execute(self, context):
+        arm_obj = _find_rf_armature(context)
+        original = _rf_original_mesh(arm_obj)
+        if not arm_obj or not original:
+            self.report({'ERROR'}, "The RF mesh isn't in the scene. Import the V3C first")
+            return {'CANCELLED'}
+        targets = _custom_mesh_targets(context)
+        if not targets:
+            self.report({'ERROR'}, "Select your mesh parts first (not the RF mesh)")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        rig = _RFRig(arm_obj, original)
+        targets, st = _seal_parts(context, rig, targets, self.gap / 100.0, self.join_parts,
+                                  self.fill_sides if self.fill_holes else 0)
+        seams = _unify_seam_weights(rig, targets)
+        note = _seal_note(st)
+        if seams:
+            note += f". {seams} seam vertices given matching weights"
         _select_only(context, targets, targets[-1])
+        if st['open_edges']:
+            select = {}
+            for o in targets:
+                b = _border_vertices(o.data)
+                if len(b):
+                    select[o] = b
+            _select_vertices(context, select)
+            note += " (selected)"
+        self.report({'INFO'}, note)
+        return {'FINISHED'}
 
-        names = ", ".join(t.name for t in targets[:3]) + ("..." if len(targets) > 3 else "")
-        msg = f"Copied RF weights onto {names}"
-        if removed_groups:
-            msg += f" (removed {removed_groups} old vertex groups)"
-        self.report({'INFO'}, msg)
-        if empty:
-            self.report({'WARNING'}, f"{empty} vertices got no weight. Use Check Weights")
+
+class RFCHAR_OT_AutoSetup(bpy.types.Operator):
+    bl_idname = "rfchar.auto_setup"
+    bl_label = "Auto Setup"
+    bl_description = ("Do it all for the selected parts: line them up with the RF character, seal "
+                      "their gaps, fit them to the RF skeleton's pose and proportions, copy its "
+                      "weights, fix what can be fixed and report the rest")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    align: BoolProperty(name="Line up with the RF mesh", default=True,
+                        description="Turn, scale and move your mesh onto the RF character")
+    seal: BoolProperty(name="Seal gaps", default=True,
+                       description="Merge border vertices that lie close together, so seams between "
+                                   "parts can't open in game")
+    join_parts: BoolProperty(name="Join parts into one mesh", default=True,
+                             description="Join the selected parts, so the borders between them "
+                                         "become shared vertices and shade smoothly")
+    gap: bpy.props.FloatProperty(
+        name="Gap", subtype='PERCENTAGE', min=0.01, max=5.0, default=0.25, precision=2,
+        description="Border vertices closer together than this (share of the character's height) "
+                    "are merged")
+    match_pose: BoolProperty(name="Fit to the RF skeleton's pose", default=True,
+                             description="For a mesh made in another pose (T-pose, arms down): find "
+                                         "its pose, copy weights in it, then move it into the RF pose")
+    adjust: BoolProperty(name="Adjust proportions", default=True,
+                         description="When your mesh's limbs are clearly longer or shorter than the "
+                                     "RF skeleton's, or its legs join higher or lower, stretch or "
+                                     "shrink just those parts so the joints sit on the skeleton. "
+                                     "Limb changes under 6% are left alone; each change is reported")
+    weights: BoolProperty(name="Copy weights", default=True)
+    rigid_small_parts: BoolProperty(
+        name="Rigid small parts", default=True,
+        description="Loose pieces smaller than 8% of the height move with a single bone")
+    repair: BoolProperty(name="Check and repair", default=True)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=320)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "align")
+        col.prop(self, "seal")
+        sub = col.column()
+        sub.enabled = self.seal
+        row = sub.row(align=True)
+        row.prop(self, "join_parts")
+        row.prop(self, "gap")
+        col.prop(self, "weights")
+        sub = col.column()
+        sub.enabled = self.weights
+        sub.prop(self, "match_pose")
+        row = sub.row()
+        row.enabled = self.match_pose
+        row.prop(self, "adjust")
+        sub.prop(self, "rigid_small_parts")
+        col.prop(self, "repair")
+
+    def execute(self, context):
+        setup = _setup_context(self, context)
+        if not setup:
+            return {'CANCELLED'}
+        rig, targets = setup
+        lines = []
+        prog = _Progress(context, 5)
+        old_rigs = _source_armatures(targets, rig.arm)
+        try:
+            with _AnimationOff(rig.arm):
+                _clear_pose(rig.arm)
+                context.view_layer.update()
+                if self.align:
+                    prog.stage(0)
+                    res = _auto_align(context, rig, targets)
+                    lines.append(('WARNING' if res['ambiguous'] else 'INFO',
+                                  f"Scaled by {res['scale']:.3f}. {_fit_note(res)}"))
+                if self.repair:
+                    loose, deg = _clean_geometry(targets, rig.h)
+                    if loose or deg:
+                        lines.append(('INFO', f"Removed {loose} loose vertices/edges, {deg} zero-size faces"))
+                if self.seal:
+                    prog.stage(1)
+                    targets, st = _seal_parts(context, rig, targets, self.gap / 100.0, self.join_parts)
+                    lines.append(('INFO', _seal_note(st)))
+                if self.repair:
+                    flipped = _flip_inside_out(context, rig, targets, rig.h)
+                    if flipped:
+                        lines.append(('INFO', f"Flipped inside-out parts on {', '.join(flipped[:3])}"))
+                transforms = None
+                if self.weights and self.match_pose:
+                    prog.stage(2)
+                    bent, lengths, moved, transforms = _fit_limbs(rig, targets, self.adjust, prog.sub)
+                    if bent:
+                        lines.append(('INFO', "Pose matched at " + ", ".join(
+                            f"{n} {round(a)}°" for n, a in bent[:6])))
+                    if lengths:
+                        lines.append(('INFO', "Proportions: length of the limb from " + ", ".join(
+                            f"{n} {_percent(f)}" for n, f in lengths[:6])))
+                    if abs(moved) >= 0.005:
+                        lines.append(('INFO', f"Proportions: body above the legs moved "
+                                              f"{'up' if moved > 0 else 'down'} by {abs(moved) * 100:.1f}% "
+                                              "of the height, to put the hips on the skeleton"))
+                if self.weights:
+                    prog.stage(3)
+                    t = _copy_weights(context, rig, targets, transforms=transforms,
+                                      rigid_small_parts=self.rigid_small_parts, progress=prog.sub)
+                    lines.append(('INFO', f"Copied weights onto {t['verts']} vertices "
+                                          f"({t['filled']} from nearby spots, {t['rigid_parts']} rigid parts)"))
+                    hidden = _hide_unused_rigs(context, old_rigs)
+                    if hidden:
+                        lines.append(('INFO', f"Hid the rig it came with ({', '.join(hidden[:2])})"))
+                context.view_layer.update()
+                if self.repair:
+                    prog.stage(4)
+                    lines += _repair(context, rig, targets, clean_geometry=False,
+                                     fix_inside_out=False, fix_weights=self.weights)
+                else:
+                    _select_only(context, targets, targets[-1])
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        finally:
+            prog.end()
+        _report_lines(self, lines)
         return {'FINISHED'}
 
 
@@ -6159,10 +7301,11 @@ class RFCHAR_PT_WorkflowPanel(bpy.types.Panel):
         layout = self.layout
         col = layout.column(align=True)
         col.label(text="1. Import the RF character (V3C)")
-        col.label(text="2. Import your mesh, Fit to RF Mesh,")
-        col.label(text="    then line it up with the RF one")
-        col.label(text="3. Copy Weights from RF Mesh,")
-        col.label(text="    then fix spots in Weight Paint")
+        col.label(text="2. Import your mesh, select it, Auto Setup")
+        col.label(text="    (or Auto Align, Seal Gaps, Match Pose,")
+        col.label(text="    Copy Weights)")
+        col.label(text="3. Paint any spots it selects")
+        col.label(text="    in Weight Paint")
         col.label(text="4. Check textures: 7 at most,")
         col.label(text="    names up to 31 characters")
         col.label(text="5. Export V3C (saves the textures too)")
@@ -6366,6 +7509,7 @@ ATLAS_TICK = "rf_atlas"
 
 class RFCHAR_AtlasImageItem(bpy.types.PropertyGroup):
     """One texture offered to Generate Texture Atlas; name = image datablock name."""
+    name: StringProperty()
     include: BoolProperty(name="Include", default=True,
                           description="Put this texture into the atlas. Unticked textures keep their own material")
     label: StringProperty()
@@ -7220,10 +8364,34 @@ class RFCHAR_PT_MeshPanel(bpy.types.Panel):
         row = layout.row()
         row.scale_y = 1.2
         row.operator("rfchar.import_custom_mesh", text="Import Mesh", icon='FILE_FOLDER')
-        layout.operator("rfchar.fit_to_rf_mesh", icon='SNAP_ON')
-        col = layout.column(align=True)
-        col.label(text="Then move, rotate and scale it to sit")
-        col.label(text="over the RF mesh. No need to apply.")
+
+        box = layout.box()
+        box.label(text="Select your mesh (all its parts):")
+        row = box.row()
+        row.scale_y = 1.4
+        row.operator("rfchar.auto_setup", text="Auto Setup", icon=_icon('SOLO_ON'))
+        col = box.column(align=True)
+        col.label(text="Lines it up, seals gaps, fits it to the")
+        col.label(text="skeleton, copies weights, fixes the rest")
+
+        layout.label(text="Or step by step:")
+        row = layout.row(align=True)
+        row.operator("rfchar.auto_align", icon=_icon('ORIENTATION_GIMBAL'))
+        row.operator("rfchar.fit_to_rf_mesh", text="Height Only", icon=_icon('SNAP_ON'))
+        row = layout.row(align=True)
+        row.label(text="Turn:")
+        row.operator("rfchar.turn_parts", text="+90°", icon=_icon('LOOP_BACK')).angle = 90.0
+        row.operator("rfchar.turn_parts", text="-90°", icon=_icon('LOOP_FORWARDS')).angle = -90.0
+        row.operator("rfchar.turn_parts", text="180°", icon=_icon('ARROW_LEFTRIGHT')).angle = 180.0
+        note = arm_obj.get('rf_fit_note') if arm_obj else None
+        if note:
+            layout.label(text=note, icon='INFO')
+        row = layout.row(align=True)
+        row.operator("rfchar.seal_gaps", icon=_icon('AUTOMERGE_ON'))
+        row.operator("rfchar.match_pose", icon=_icon('POSE_HLT'))
+        if arm_obj and arm_obj.data.pose_position == 'POSE' and _armature_is_posed(arm_obj) \
+                and not (arm_obj.animation_data and arm_obj.animation_data.action):
+            layout.label(text="Posed: Copy Weights will use this pose", icon=_icon('ARMATURE_DATA'))
 
         parts = _bound_custom_meshes(context, arm_obj)
         if parts:
@@ -7259,6 +8427,7 @@ class RFCHAR_PT_WeightsPanel(bpy.types.Panel):
         row = layout.row()
         row.scale_y = 1.3
         row.operator("rfchar.transfer_weights", icon='MOD_DATA_TRANSFER')
+        layout.operator("rfchar.repair_mesh", icon=_icon('TOOL_SETTINGS'))
         row = layout.row(align=True)
         row.operator("rfchar.check_weights", icon='VIEWZOOM')
         row.operator("rfchar.clean_weights", icon='MOD_VERTEX_WEIGHT')
@@ -7724,6 +8893,12 @@ _classes = (
     RFCHAR_OT_FitToRFMesh,
     RFCHAR_OT_BindToArmature,
     RFCHAR_OT_TransferWeights,
+    RFCHAR_OT_AutoAlign,
+    RFCHAR_OT_TurnParts,
+    RFCHAR_OT_MatchPose,
+    RFCHAR_OT_RepairMesh,
+    RFCHAR_OT_SealGaps,
+    RFCHAR_OT_AutoSetup,
     RFCHAR_OT_ToggleRFMesh,
     RFCHAR_OT_ToggleHitboxes,
     RFCHAR_OT_TogglePropPoints,

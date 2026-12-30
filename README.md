@@ -7,7 +7,7 @@ Blender add-on for importing and exporting Red Faction character meshes (V3C/V3M
 - **V3C/V3M Import:** Character meshes with armature, bone weights, materials, collision spheres, prop points, and LODs
 - **V3C Export:** Full mesh export with skeleton, weights, collision spheres, and prop points
 - **RFA Import/Export:** Batch import stock animations, preview in Blender; unedited animations re-export byte-exact, edited ones with your changes
-- **Custom Mesh Workflow:** Import OBJ/FBX/glTF/DAE/GLM, fit it to the RF character, copy weights from the original onto any number of parts, check weight coverage, export with up to 7 textures
+- **Custom Mesh Workflow:** Import OBJ/FBX/glTF/DAE/GLM, then one click (Auto Setup) lines it up with the RF character (any up axis, facing or unit), seals the gaps between its pieces, fits it to the RF skeleton's pose and proportions, copies the weights and repairs the mesh; or do each step yourself. Export with up to 7 textures
 - **Textures:** Convert textures to RF-ready TGAs in one click, combine textures into an atlas, see which files each multiplayer character loads
 - **Animation Management:** Browse and switch animations, delete individually or in bulk
 - **Blender 4.0–5.0+** compatible (layered action API supported)
@@ -19,13 +19,34 @@ Blender add-on for importing and exporting Red Faction character meshes (V3C/V3M
 3. Blender 4.2 and later: Edit → Preferences → Add-ons → ⌄ (top right) → Install from Disk…, and pick the zip. It installs as an extension and is enabled.
 4. Blender 4.0–4.1: Edit → Preferences → Add-ons → Install…, pick the zip, then enable "RF Character Tools (V3C/V3M/RFA)".
 
+### Automatic updates (Blender 4.2 and later)
+
+Instead of a zip, Blender can install the add-on from this repository's update feed and offer each new version as an update:
+
+1. Edit → Preferences → System → Network: turn on Allow Online Access.
+2. Edit → Preferences → Get Extensions → Repositories (top right) → + → Add Remote Repository.
+3. URL: `https://raw.githubusercontent.com/RomekRF/RF-Character-Tools/blender-repo/index.json`
+4. Tick Check for Updates on Startup and press Create.
+5. If a copy installed from a zip is there, uninstall it first; two copies would load side by side.
+6. Find "RF Character Tools" in Get Extensions and press Install.
+
+The feed is the `blender-repo` branch. A GitHub workflow rebuilds it from `main` whenever the add-on changes there (`tools/make_update_feed.py`), so releasing an update is: raise `version` in `blender_manifest.toml` and `bl_info`, and push to `main`.
+
 ## Workflow
 
 The sidebar follows these steps:
 
 1. **Import the RF character.** Import V3C, then Find Textures to show the stock textures.
-2. **Your mesh.** Import Mesh (OBJ, FBX, glTF, DAE, GLM, STL, PLY); the new parts are left selected. Fit to RF Mesh scales them to the RF character's height and stands them on its spot; then move, rotate and scale them over the RF mesh as needed. Transforms don't need applying; export writes the mesh where it sits in the scene.
-3. **Weights.** Select every part of your mesh and press Copy Weights from RF Mesh. It binds the parts to the RF armature, copies the RF character's weights from the nearest point of its surface, removes leftover rigs (for example from an FBX) and keeps the 4 strongest bones per vertex, as the game does. Check Weights selects any vertex left without weights; fix spots in Weight Paint, then press Limit to 4 Bones.
+2. **Your mesh.** Import Mesh (OBJ, FBX, glTF, DAE, GLM, STL, PLY); the new parts are left selected. Press **Auto Setup**. It:
+   - turns, scales and moves your mesh onto the RF character (it works out which way is up and which way the mesh faces, and centimetres or inches);
+   - removes loose vertices and zero-size faces, flips parts that are inside out, and seals gaps: border vertices that lie close together become one, and the parts are joined into one mesh;
+   - finds your mesh's pose (T-pose, arms down) and where its proportions differ from the RF skeleton's, copies the weights, then moves your mesh onto the skeleton: limbs into the RF pose, limbs that are 6% or more too long or short resized, hips on the skeleton, feet on the floor;
+   - fills vertices left without weights, keeps 4 bones per vertex, gives both sides of every seam the same weights and selects anything it couldn't fix.
+
+   It lists every change it made to your mesh's proportions. Untick "Adjust proportions" to keep them as they are.
+
+   Step by step instead: **Auto Align** (or **Height Only**, the old Fit, plus the Turn buttons), **Seal Gaps**, **Match Pose** (adjust any limb in Pose Mode afterwards), then Copy Weights. Proportions are only adjusted by Auto Setup. Transforms don't need applying; export writes the mesh where it sits in the scene.
+3. **Weights.** Copy Weights from RF Mesh binds the parts to the RF armature and copies the RF character's weights from the nearest point of its surface. A spot far from the RF mesh (a cape, a coat) or facing away from it (the inside of an arm, next to the chest) takes the weights of the nearest spot of your mesh that did match, so it follows where it is attached. Small loose parts (buttons, eyes, armour plates) follow a single bone. Shape keys are kept. **Check & Repair** fixes what it can and selects the rest, including vertices that follow a bone far away from them; fix those in Weight Paint, then press Limit to 4 Bones.
 4. **Textures.** Press Convert Textures for RF: every texture of your mesh is written as an RF-ready TGA into one folder and your materials switch to those files, so Blender shows what the game gets. Click a texture in the list to rename it, replace its image or select the faces that use it. RF allows 7 textures per character; Combine Textures merges some into one.
 5. **Export.** Export V3C writes every visible part bound to the armature as one mesh, and saves each texture as an uncompressed `.tga` next to the V3C.
 
@@ -47,10 +68,15 @@ Some multiplayer characters wear a skin (`$SkinName` in pc_multi.tbl, `$Skin` in
 
 ## Custom Mesh Tips
 
+- Auto Align reports how much of your mesh sits on the RF one. If it says to check the facing, the mesh is too symmetric to tell front from back: use Turn 180° if needed
 - Line your mesh up with the RF character at the joints; Copy Weights takes each vertex's weights from the nearest point of the RF mesh
 - Weight paint problem areas (shoulders, hips, knees) for best results
 - The RF mesh, hitboxes, prop points and LODs can be shown and hidden in the Your Mesh panel
 - Hard edges and flat faces are exported as they look in Blender; Smooth all normals in the export options smooths every vertex instead
+
+## Testing a build
+
+`tests/blender_self_test.py` runs inside Blender (Scripting tab, open it, Run Script). It builds a stand-in character in a new scene, runs Auto Setup and each step on it and writes the results to `blender_self_test_result.txt` next to the script. Set `STOCK_V3C` (and `CUSTOM_MODEL`) at its top to run on real files as well.
 
 ## Panel Location
 
@@ -58,7 +84,7 @@ Some multiplayer characters wear a skin (`$SkinName` in pc_multi.tbl, `$Skin` in
 
 ## Compatibility
 
-- Blender 4.0 through 5.0+
+- Blender 4.0 through 5.3
 - Red Faction PC (V3C/V3M format version 0x40000)
 - Works with [Alpine Faction](https://github.com/GooberRF/alpinefaction) (DDS textures, no hard caps)
 

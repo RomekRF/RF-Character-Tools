@@ -1,0 +1,38 @@
+# Publishes the Blender update feed (the blender-repo branch) whenever the add-on
+# changes on main. Blender reads that branch to offer the new version as an update.
+name: Blender update feed
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rf_character_tools/**"
+      - "tools/make_update_feed.py"
+      - ".github/workflows/update-feed.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blender-update-feed
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the feed
+        run: python3 tools/make_update_feed.py "$RUNNER_TEMP/feed"
+      - name: Publish to the blender-repo branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP/feed"
+          git init -q -b blender-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "RF Character Tools $(python3 -c "import json; print(json.load(open('index.json'))['data'][0]['version'])")"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" blender-repo
