@@ -1,5 +1,57 @@
 # Changelog
 
+## v1.13.0 — First-person arms, tested on the stock characters
+
+First-person arms
+- The Textures panel now lists, for each stock multiplayer character that uses the imported mesh, the three textures its first-person arms use (hand, forearm, upper arm; from pc_multi.tbl and fpgun.tbl).
+- New Make First-Person Arms, and an option in Convert Textures for RF that does the same: writes those three textures for your character. The stock textures are read straight from the game's .vpp files and repainted in your mesh's colours where it follows the hand, forearm and upper-arm bones. Where a stock texture is suit cloth (the part its red and blue team versions paint differently) only the cloth is repainted, so plates, straps and seams stay. A texture with no cloth is repainted whole.
+- The `_red` and `_blue` team versions are written too (the game loads those in team games, and would otherwise show the stock arms). By default they equal the normal one; "Red and blue cloth" tints the cloth instead.
+- Red Faction's folder is found by itself (remembered once found); it can be set in the dialog.
+- Only textures change: the arm's shape in first person stays the stock one. Some sets are shared between characters; the report says which other characters the files belong to.
+
+Auto Setup, after running it on all 20 stock multiplayer characters
+- Each stock mesh, laid down, turned and scaled, comes back lined up with nothing bent or resized, with its own weights to within 1 to 2%.
+- Legs: v1.12 moved the body to where the legs join; that reading turned out unsteady on real meshes (coats, holsters). Now only the legs change, and only to put the feet on the floor when they are more than 1.5% of the height above or below it.
+- Arms: length is now measured between real vertices, the same way on both meshes, and changed only from 10% (was 6%): an open hand against a closed one already reads as a few percent.
+- Copy Weights compares against the RF surface's smooth normals and accepts a vertex lying on the surface whatever its normal. On the low-poly RF meshes the old check failed about one vertex in six and gave those their neighbours' weights.
+- Loose parts are made rigid from 5% of the height down (was 8%); hands modelled as separate pieces are bigger than that and keep bending.
+
+## v1.12.0 — Seal, proportions, Blender 5.3
+
+Your mesh
+- New Seal Gaps: border vertices that lie close together (0.25% of the character's height unless you change it) become one, so seams between pieces can't open when the character moves. By default the selected parts are joined into one mesh first, so the borders between them become shared vertices and shade smoothly; with that off, the parts stay separate and their borders are moved exactly onto each other. Small holes can be filled on request. Open edges that are left get selected.
+- Auto Setup now seals too, and fits your mesh to the RF skeleton's proportions ("Adjust proportions"):
+  - A limb that is clearly longer or shorter than the RF skeleton's (6% or more, measured where the limb ends) is made to fit, so the hand ends where the RF hand ends. Hands, feet and the head keep their size.
+  - When your mesh's legs join higher or lower than the RF character's, the body above the legs moves to put the hips on the skeleton and the legs are resized so the feet stand on the floor.
+  - Every change is listed (for example "length of the limb from Bip01 L Clavicle -9%"). Differences too small to matter change nothing.
+- Auto Setup no longer poses the RF armature while it works; nothing is left posed if it stops halfway.
+- A rig your model came with (FBX, glTF) is put in its rest pose first, moves along when the mesh is lined up, and is hidden once the mesh is on the RF armature.
+
+Weights
+- Copy Weights works on all selected parts as one mesh, with vertices that sit on each other counted as one. Both sides of every seam (between parts, and along split UV edges) get identical weights, and pieces that only touch at a seam are no longer taken for loose parts.
+- Check & Repair gives seam vertices matching weights and reports how many open edges the mesh has.
+- Match Pose ignores finger, toe and other small side bones when it looks for limbs; before, a skeleton with finger bones had no arms to bend.
+- Pose matching compares evenly spread points on both meshes, and weighs each possible bend together with the limb length it would need. Arms that are longer or shorter than the RF ones no longer pull the wrong joint.
+
+Other
+- Blender 5.3: list items' built-in `name` became read-only there; the atlas list defines its own.
+- New buttons check that their icon exists in the running Blender (a missing icon used to blank the panel).
+- New update feed: Blender 4.2 and later can install the add-on from this repository and offer new versions as updates (see Installation in the README). `tools/make_update_feed.py` builds the feed and a GitHub workflow publishes it to the `blender-repo` branch on every push to `main`.
+- New `tests/blender_self_test.py`: run it inside Blender to try every setup tool on a stand-in character, or on a stock V3C and a model of yours.
+
+## v1.11.0 — Auto Setup
+
+Your mesh
+- New Auto Setup: one click lines your mesh up with the RF character, matches the pose, copies the weights, repairs the mesh and reports what is left. Each step can be switched off.
+- New Auto Align: finds which way is up (Y-up or lying files), which way the mesh faces and its scale (metres, centimetres, inches), then moves it onto the RF character. It reports how much of your mesh sits on the RF one, and says when the mesh is too symmetric to tell front from back.
+- New Turn buttons (+90°, -90°, 180°) about the RF character's spot. Fit to RF Mesh is now "Height Only".
+- New Match Pose: bends the RF armature's arms, legs and head to your mesh's pose (T-pose, arms down). Only limbs are bent, and only when that clearly brings the meshes together, so limbs that already match stay put.
+
+Weights
+- Copy Weights from RF Mesh rewritten. It no longer applies a Data Transfer modifier, so meshes with shape keys (most FBX and glTF characters) work. Spots far from the RF surface or facing away from it (inner arms, inner thighs, capes) take weights from the nearest matching spot of your own mesh instead of grabbing the wrong limb. Small loose parts can be made rigid ("Rigid small parts").
+- When the armature is posed (by Match Pose or by hand), Copy Weights copies in that pose and then moves your mesh, shape keys included, into the RF rest pose.
+- New Check & Repair: removes loose vertices/edges and zero-size faces, flips parts that are inside out, fills unweighted vertices from their neighbours, limits to 4 bones, then reports missing UVs, shape keys and vertices that follow a bone far away from them, and selects them.
+
 ## v1.10.5
 
 - Combine Textures ignored the tick boxes when run from the dialog and combined every texture. The ticks are now stored on the images themselves, so they reach the atlas, and the dialog remembers them next time.
