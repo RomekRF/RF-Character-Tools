@@ -3,7 +3,7 @@
 This branch is what Blender reads to install RF Character Tools and offer updates.
 It is written by `tools/make_update_feed.py` on the main branch; don't edit it by hand.
 
-Current version: **1.12.0**
+Current version: **1.13.0**
 
 ## Add it to Blender (4.2 or later)
 

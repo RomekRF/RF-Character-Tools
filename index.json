@@ -7,7 +7,7 @@
       "id": "rf_character_tools",
       "name": "RF Character Tools",
       "tagline": "Import and export Red Faction V3C / RFA character meshes and animations",
-      "version": "1.12.0",
+      "version": "1.13.0",
       "type": "add-on",
       "maintainer": "RomekRF",
       "license": [
@@ -21,9 +21,9 @@
         "Rigging",
         "Animation"
       ],
-      "archive_url": "./rf_character_tools-1.12.0.zip",
-      "archive_size": 99827,
-      "archive_hash": "sha256:1568684e3a1bd8e1ff9954ddd5171bdb200b6572b5858e85715341baddd73b45"
+      "archive_url": "./rf_character_tools-1.13.0.zip",
+      "archive_size": 108878,
+      "archive_hash": "sha256:1a85941f7aac7c652727b5795e6e2c7b70663c4a5532041c567e64ba5ef615b6"
     }
   ]
 }
